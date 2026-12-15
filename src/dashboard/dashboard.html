@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>API Tracker</title>
+    <link rel="icon" href="../../icons/icon32.png" />
+    <link rel="stylesheet" href="dashboard.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar">
+        <div class="brand">
+          <img src="../../icons/icon32.png" alt="" width="20" height="20" />
+          <span>API Tracker</span>
+          <button id="closeSidebar" class="icon only-narrow" title="Close">✕</button>
+        </div>
+        <div class="side-actions">
+          <button id="importBtn" title="Import a .api-tracker.json session file">Import</button>
+          <button id="settingsBtn" title="Settings">Settings</button>
+          <input id="importFile" type="file" accept=".json,application/json" hidden />
+        </div>
+        <ul id="sessionList"></ul>
+      </aside>
+
+      <main id="main">
+        <header class="toolbar">
+          <button id="openSidebar" class="icon" title="Sessions">☰</button>
+          <div class="title">
+            <input id="sessionName" type="text" spellcheck="false" aria-label="Session name" />
+            <div id="sessionMeta" class="meta"></div>
+          </div>
+          <nav id="views" class="segmented">
+            <button data-view="steps">Steps</button>
+            <button data-view="network">Network</button>
+            <button data-view="console">Console</button>
+            <button data-view="video">Video</button>
+          </nav>
+          <div class="menu">
+            <button id="exportBtn">Export ▾</button>
+            <div id="exportMenu" class="menu-list" hidden>
+              <button data-export="html">HTML report (shareable)</button>
+              <button data-export="har">HAR (open in DevTools / Postman)</button>
+              <button data-export="json">Session JSON (re-importable)</button>
+              <button data-export="video">Video (.webm)</button>
+            </div>
+          </div>
+        </header>
+
+        <div class="filters">
+          <input id="search" type="search" placeholder="Filter: URL, method, status, body, element…" />
+          <div id="statusFilter" class="chips">
+            <button data-status="all">All</button>
+            <button data-status="s2">2xx</button>
+            <button data-status="s3">3xx</button>
+            <button data-status="s4">4xx</button>
+            <button data-status="s5">5xx</button>
+            <button data-status="errors">Errors</button>
+            <button data-status="pending">Pending</button>
+          </div>
+          <div id="summary" class="summary"></div>
+        </div>
+
+        <div id="content"></div>
+      </main>
+
+      <section id="detail" hidden></section>
+    </div>
+
+    <dialog id="lightbox">
+      <figure id="lightboxFigure"></figure>
+      <p class="muted">Click anywhere or press Esc to close</p>
+    </dialog>
+
+    <dialog id="settings">
+      <form method="dialog" id="settingsForm">
+        <h2>Settings</h2>
+        <label class="check"><input type="checkbox" name="screenshotOnAction" /> Screenshot after every click / submit / change</label>
+        <label class="check"><input type="checkbox" name="captureBodies" /> Capture request and response bodies</label>
+        <label class="check"><input type="checkbox" name="captureConsole" /> Capture console logs and errors</label>
+        <label class="check"><input type="checkbox" name="maskSecretsOnExport" /> Mask tokens, passwords and auth headers in exports</label>
+        <label class="field">Max body size (KB) <input type="number" name="maxBodyKB" min="1" max="20480" /></label>
+        <label class="field">Link calls to a click if they start within (ms) <input type="number" name="actionWindowMs" min="0" max="30000" step="100" /></label>
+        <label class="field">Screenshot JPEG quality (10–100) <input type="number" name="screenshotQuality" min="10" max="100" /></label>
+        <label class="field">Ignore URLs (one per line, text or /regex/)
+          <textarea name="ignorePatterns" rows="4" placeholder="google-analytics.com&#10;/\/(metrics|telemetry)\//"></textarea>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" id="clearAll" class="danger">Delete all sessions</button>
+          <span class="spacer"></span>
+          <button value="cancel" formnovalidate>Cancel</button>
+          <button value="save" class="primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" hidden></div>
+    <script type="module" src="dashboard.js"></script>
+  </body>
+</html>

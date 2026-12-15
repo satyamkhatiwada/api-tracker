@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "API Tracker",
+  "short_name": "API Tracker",
+  "version": "0.1.0",
+  "description": "See every API call a page makes, its payload, response and timing, and which UI click triggered it. Includes step screenshots and tab video recording.",
+  "minimum_chrome_version": "116",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "API Tracker",
+    "default_popup": "src/popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "src/background/service-worker.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "src/dashboard/dashboard.html?panel=1"
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "tabs",
+    "scripting",
+    "tabCapture",
+    "offscreen",
+    "sidePanel"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["src/content/injected.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["src/content/bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+A" }
+    },
+    "toggle-tracking": {
+      "suggested_key": { "default": "Alt+Shift+T" },
+      "description": "Start / stop tracking the current tab"
+    },
+    "take-screenshot": {
+      "suggested_key": { "default": "Alt+Shift+K" },
+      "description": "Take a screenshot in the current session"
+    }
+  }
+}

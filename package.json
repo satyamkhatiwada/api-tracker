@@ -1,0 +1,14 @@
+{
+  "name": "api-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser extension that shows every API call a page makes, linked to the UI click that triggered it, with screenshots and video.",
+  "type": "module",
+  "scripts": {
+    "icons": "node scripts/make-icons.mjs",
+    "demo": "node scripts/demo-server.mjs",
+    "check": "node scripts/check.mjs",
+    "zip": "node scripts/zip.mjs"
+  },
+  "license": "MIT"
+}

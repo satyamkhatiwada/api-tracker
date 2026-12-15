@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>API Tracker demo shop</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 860px; margin: 30px auto; padding: 0 16px; color: #1f2937; }
+      h1 { margin-bottom: 4px; }
+      section { border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px 16px; margin: 14px 0; }
+      button { font: inherit; padding: 7px 14px; border-radius: 7px; border: 1px solid #c7d2fe; background: #eef2ff; cursor: pointer; margin: 3px 4px 3px 0; }
+      button.primary { background: #4f46e5; color: #fff; border-color: #4f46e5; }
+      input, select { font: inherit; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 6px; }
+      #products { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; margin-top: 10px; }
+      .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; }
+      #log { font: 12px ui-monospace, monospace; background: #f9fafb; padding: 8px; border-radius: 6px; min-height: 40px; white-space: pre-wrap; }
+      .muted { color: #6b7280; }
+    </style>
+  </head>
+  <body>
+    <h1>Demo Shop</h1>
+    <p class="muted">A small test site for API Tracker. Start tracking this tab, then try the buttons. Each one calls a different kind of API.</p>
+
+    <section>
+      <h3>Products (fetch, GET)</h3>
+      <label>Category
+        <select id="category" data-testid="category-filter">
+          <option value="">All</option>
+          <option value="books">Books</option>
+          <option value="games">Games</option>
+        </select>
+      </label>
+      <button id="load" class="primary">Load products</button>
+      <button id="more">Load more (pushState)</button>
+      <div id="products"></div>
+    </section>
+
+    <section>
+      <h3>Login (form submit, POST JSON)</h3>
+      <form id="login">
+        <input name="email" type="email" placeholder="Email" value="demo@example.com" />
+        <input name="password" type="password" placeholder="Password (try: secret)" value="wrong" />
+        <button type="submit" class="primary">Sign in</button>
+      </form>
+    </section>
+
+    <section>
+      <h3>Other calls</h3>
+      <button id="cart" aria-label="Add first product to cart">Add to cart (XHR POST)</button>
+      <button id="upload">Upload (FormData)</button>
+      <button id="slow">Slow endpoint (2.5 s)</button>
+      <button id="boom">Server error (500)</button>
+      <button id="missing">Not found (404)</button>
+      <button id="cors">Cross-origin call</button>
+      <button id="parallel">3 calls in parallel</button>
+      <button id="jserror">Throw a JS error</button>
+    </section>
+
+    <section>
+      <h3>Page log</h3>
+      <div id="log"></div>
+    </section>
+
+    <script>
+      const log = (m) => { document.getElementById('log').textContent = m + '\n' + document.getElementById('log').textContent; };
+      let page = 1;
+      let lastProducts = [];
+
+      async function loadProducts() {
+        const cat = document.getElementById('category').value;
+        const res = await fetch(`/api/products?page=${page}${cat ? `&category=${cat}` : ''}`, { headers: { Accept: 'application/json', 'X-Client': 'demo' } });
+        const data = await res.json();
+        lastProducts = data.items;
+        document.getElementById('products').innerHTML = data.items.map((p) => `<div class="card"><b>${p.name}</b><br>£${p.price}</div>`).join('');
+        console.info('Loaded', data.items.length, 'products', { page, cat });
+      }
+
+      document.getElementById('load').onclick = () => { page = 1; loadProducts(); };
+      document.getElementById('category').onchange = () => { page = 1; loadProducts(); };
+      document.getElementById('more').onclick = () => { page++; history.pushState({ page }, '', `?page=${page}`); loadProducts(); };
+
+      document.getElementById('login').onsubmit = async (e) => {
+        e.preventDefault();
+        const form = new FormData(e.target);
+        const res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: form.get('email'), password: form.get('password') }),
+        });
+        const body = await res.json();
+        if (!res.ok) console.warn('Login failed', body);
+        else { localStorage.token = body.token; log('Logged in as ' + body.user.email); }
+      };
+
+      document.getElementById('cart').onclick = () => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/cart');
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        if (localStorage.token) xhr.setRequestHeader('Authorization', 'Bearer ' + localStorage.token);
+        xhr.onload = () => log('Cart: ' + xhr.responseText);
+        xhr.send(JSON.stringify({ productId: (lastProducts[0] || {}).id || 1, qty: 1 }));
+      };
+
+      document.getElementById('upload').onclick = () => {
+        const fd = new FormData();
+        fd.append('title', 'Receipt');
+        fd.append('file', new Blob(['hello world'], { type: 'text/plain' }), 'receipt.txt');
+        fetch('/api/upload', { method: 'POST', body: fd }).then((r) => r.json()).then((j) => log('Uploaded ' + j.bytes + ' bytes'));
+      };
+
+      document.getElementById('slow').onclick = () => fetch('/api/slow').then((r) => r.json()).then(() => log('Slow call done'));
+      document.getElementById('boom').onclick = () => fetch('/api/boom').then((r) => r.json()).then((j) => console.error('Server said:', j.error));
+      document.getElementById('missing').onclick = () => fetch('/api/nope');
+      document.getElementById('cors').onclick = () =>
+        fetch('https://jsonplaceholder.typicode.com/todos/1').then((r) => r.json()).then((j) => log('Remote todo: ' + j.title)).catch((e) => console.error(e));
+      document.getElementById('parallel').onclick = () =>
+        Promise.all([1, 2, 3].map((id) => fetch('/api/products/' + id).then((r) => r.json()))).then((all) => log('Fetched ' + all.map((p) => p.name).join(', ')));
+      document.getElementById('jserror').onclick = () => { null.boom(); };
+
+      // A background poll that is NOT triggered by a click.
+      setInterval(() => fetch('/api/health'), 15000);
+      loadProducts();
+    </script>
+  </body>
+</html>
