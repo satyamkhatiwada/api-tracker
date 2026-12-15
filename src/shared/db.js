@@ -111,6 +111,35 @@ export const db = {
     await complete(t);
   },
 
+  /**
+   * Empties a session but keeps the session itself. keepMedia keeps screenshots
+   * (their events and images) and the video; otherwise everything is deleted.
+   */
+  async clearSession(sessionId, { keepMedia = false } = {}) {
+    const d = await open();
+    const t = d.transaction(['events', 'blobs'], 'readwrite');
+    const events = t.objectStore('events');
+    const req = events.index('sessionId').openCursor(IDBKeyRange.only(sessionId));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      if (!(keepMedia && cursor.value.kind === 'screenshot')) cursor.delete();
+      cursor.continue();
+    };
+    if (!keepMedia) {
+      const blobs = t.objectStore('blobs');
+      const breq = blobs.index('sessionId').openKeyCursor(IDBKeyRange.only(sessionId));
+      breq.onsuccess = () => {
+        const cursor = breq.result;
+        if (cursor) {
+          blobs.delete(cursor.primaryKey);
+          cursor.continue();
+        }
+      };
+    }
+    await complete(t);
+  },
+
   async clearAll() {
     const d = await open();
     const t = d.transaction(['sessions', 'events', 'blobs'], 'readwrite');

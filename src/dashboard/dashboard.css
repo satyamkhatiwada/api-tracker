@@ -1361,3 +1361,64 @@ button.recording {
 .side-switch {
   margin: 10px 14px 4px;
 }
+
+/* ------------------------------------------------------------ panel tabs (logs of this browser tab) */
+.ptabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg2);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.ptab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 160px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-bottom: none;
+  border-radius: 7px 7px 0 0;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  flex: none;
+}
+.ptab:hover {
+  color: var(--text);
+}
+.ptab.on {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--line2);
+  margin-bottom: -1px;
+  padding-bottom: 6px;
+}
+.ptab .ptab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ptab .ptab-count {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--line);
+  color: var(--muted);
+}
+.ptab .ptab-paused {
+  width: 7px;
+  height: 9px;
+  border-left: 2.5px solid var(--warn);
+  border-right: 2.5px solid var(--warn);
+  flex: none;
+}
+.ptab.add {
+  font-size: 15px;
+  font-weight: 600;
+  padding: 3px 11px;
+  color: var(--accent);
+}

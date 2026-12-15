@@ -11,6 +11,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   settingsVersion: SETTINGS_VERSION,
   autoTrack: true, // start tracking automatically on every website you visit
   excludeHosts: '', // one per line: never auto-track these sites (and their subdomains)
+  keepMediaOnClear: false, // Clear keeps screenshots and video when on
   keepAutoSessions: 30, // how many automatic sessions to keep before the oldest are deleted
   screenshotOnAction: false, // capture the visible tab after every click / submit / change
   captureBodies: true, // read request + response bodies

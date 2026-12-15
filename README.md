@@ -71,6 +71,13 @@ No build step is needed: the extension is plain JavaScript.
 5. Optional, from the bar at the top of the panel: **Record video**, **Screenshot**, or **Pause** tracking for this tab. **Full view ↗** opens the dashboard with all sessions in a tab.
 6. **Export** an HTML report, a HAR file, session JSON or the video.
 
+**Clear** (🗑 in the panel) empties the current log and keeps tracking. Screenshots and video are deleted too, unless you tick **Settings → Keep screenshots and video when I press Clear**.
+
+**Tabs inside the panel** work like browser tabs for your logs:
+- Press **+** to start a fresh log on the same page. The previous tab stops tracking and is kept as it is.
+- Only one tab tracks at a time (green dot). Stopped tabs show a pause mark.
+- Opening another tab stops the one that was tracking. A stopped tab only tracks again when you open it and press **▶ Resume**.
+
 **Turn auto-tracking on or off** with the **Auto-track** switch at the top of the panel (or in the sidebar). When it is off, no new sites are tracked and the automatic sessions that are running are stopped. Your manual sessions keep going.
 
 If a page was already open before you installed the extension, opening the panel attaches to it. Use **Track & reload** to also capture what it loads at startup.

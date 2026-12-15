@@ -236,6 +236,81 @@ async function startManual(tabId, { reload = false, record = false } = {}) {
   return { ok: true, sessionId, warning };
 }
 
+/** A session the user split off or resumed is kept (not pruned), unless it is empty. */
+async function keepIfUsed(sessionId) {
+  const s = await db.get('sessions', sessionId);
+  if (s && s.auto && !isEmptySession(s)) await updateSession(sessionId, (x) => (x.auto = false));
+}
+
+/** Panel "+": stop the tab's current log and start a fresh one on the same page. */
+function newPanelTab(tabId) {
+  return withTabLock(tabId, async () => {
+    const tab = await chrome.tabs.get(tabId);
+    if (!TRACKABLE.test(tab.url || '')) throw new Error('This page cannot be tracked.');
+    const current = await sessionForTab(tabId);
+    if (current) {
+      await keepIfUsed(current);
+      await stopSession(tabId);
+    }
+    await setPaused(tabId, false);
+    const n = (await db.all('sessions')).filter((s) => s.tabId === tabId).length + 1;
+    const sessionId = await createSession(tabId, tab.url, { auto: false });
+    await updateSession(sessionId, (x) => (x.name = `${hostOf(tab.url) || 'Session'} · Tab ${n}`));
+    const attached = await pushConfig(tabId, true);
+    broadcast({ type: 'sessions-changed' });
+    return { ok: true, sessionId, warning: attached ? undefined : 'Reload the page to start capturing.' };
+  });
+}
+
+/** Resume an earlier log on this tab; whatever was tracking here stops. */
+function resumeSession(tabId, sessionId) {
+  return withTabLock(tabId, async () => {
+    const tab = await chrome.tabs.get(tabId);
+    if (!TRACKABLE.test(tab.url || '')) throw new Error('This page cannot be tracked.');
+    if (!(await db.get('sessions', sessionId))) throw new Error('That log no longer exists.');
+    const current = await sessionForTab(tabId);
+    if (current === sessionId) return { ok: true, sessionId };
+    if (current) {
+      await keepIfUsed(current);
+      await stopSession(tabId);
+    }
+    // The log may be live in another browser tab: stop it there first.
+    const active = await loadActive();
+    const other = Object.keys(active).find((k) => active[k] === sessionId);
+    if (other) await stopSession(Number(other), { pause: true });
+    const s = await updateSession(sessionId, (x) => {
+      x.endedAt = null;
+      x.auto = false;
+      x.tabId = tabId;
+    });
+    await mutateActive((a) => {
+      a[tabId] = sessionId;
+    });
+    await setPaused(tabId, false);
+    const attached = await pushConfig(tabId, true);
+    updateBadge(tabId, s);
+    broadcast({ type: 'sessions-changed' });
+    return { ok: true, sessionId, warning: attached ? undefined : 'Reload the page to start capturing.' };
+  });
+}
+
+/** Clear: empty a log and keep tracking into it. */
+async function clearSessionLog(sessionId) {
+  const { keepMediaOnClear } = await settings();
+  const keepMedia = !!keepMediaOnClear;
+  await serial(() => db.clearSession(sessionId, { keepMedia }));
+  for (const [tabId, sid] of Object.entries(await loadActive())) if (sid === sessionId) lastAction.delete(Number(tabId));
+  const s = await updateSession(sessionId, (x) => {
+    const shots = keepMedia ? (x.stats && x.stats.screenshots) || 0 : 0;
+    x.stats = { ...emptyStats(), screenshots: shots };
+    if (!keepMedia && x.recording && x.recording.status !== 'recording') x.recording = null;
+  });
+  if (s && s.tabId != null && (await sessionForTab(s.tabId)) === sessionId) updateBadge(s.tabId, s);
+  broadcast({ type: 'cleared', sessionId });
+  broadcast({ type: 'sessions-changed' });
+  return { ok: true, keepMedia };
+}
+
 async function pruneAutoSessions() {
   const keep = Math.max(1, Number((await settings()).keepAutoSessions) || 30);
   const live = new Set(Object.values(await loadActive()));
@@ -781,6 +856,9 @@ const handlers = {
   'tab:state': (msg) => tabState(msg.tabId),
   'tab:start': (msg) => startManual(msg.tabId, msg),
   'tab:stop': (msg) => stopSession(msg.tabId, { pause: true }),
+  'tab:new': (msg) => newPanelTab(msg.tabId),
+  'tab:resume': (msg) => resumeSession(msg.tabId, msg.sessionId),
+  'dash:clear': (msg) => clearSessionLog(msg.sessionId),
   async 'tab:screenshot'(msg) {
     const sessionId = await sessionForTab(msg.tabId);
     if (!sessionId) throw new Error('This tab is not being tracked.');

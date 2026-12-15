@@ -112,9 +112,14 @@ async function followActiveTab() {
     S.lastFollowed = id;
     S.manualPick = false;
     if (id !== S.sessionId) await selectSession(id);
-  } else if (!id && !S.manualPick && S.sessionId) {
-    clearSelection();
-    render();
+  } else if (!id && !S.manualPick) {
+    // Nothing tracking here: show this tab's most recent (stopped) log, if it has one.
+    const last = S.sessions.filter((s) => s.tabId === tab.id).sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (last && last.id !== S.sessionId) await selectSession(last.id);
+    else if (!last && S.sessionId) {
+      clearSelection();
+      render();
+    }
   }
   await refreshTabState();
   // Opening the panel on a page that was open before the extension was installed: attach now.
@@ -239,6 +244,45 @@ function renderSessionList() {
         })
         .join('')
     : '<li class="empty">No sessions yet. Open any website: it is tracked automatically.</li>';
+  renderPanelTabs();
+}
+
+/** Panel tabs: the logs of the current browser tab, like browser tabs. Only one tracks at a time. */
+function renderPanelTabs() {
+  const el = $('#ptabs');
+  const t = S.tab;
+  if (!IS_PANEL || !t || !t.trackable) {
+    el.hidden = true;
+    return;
+  }
+  const live = liveIds();
+  const list = S.sessions.filter((s) => s.tabId === t.tabId).sort((a, b) => a.startedAt - b.startedAt);
+  const tabs = list
+    .map((s, i) => {
+      const label = s.name.includes(' · ') ? `Tab ${i + 1}` : s.name;
+      const on = live.has(s.id);
+      return `<button class="ptab${s.id === S.sessionId ? ' on' : ''}${on ? ' live' : ''}" data-ptab="${esc(s.id)}" title="${esc(s.name)}${on ? ' (tracking)' : ' (stopped: open it and press Resume to track again)'}">
+  ${on ? '<span class="dot live"></span>' : '<span class="ptab-paused" aria-label="stopped"></span>'}<span class="ptab-name">${esc(label)}</span><span class="ptab-count">${(s.stats && s.stats.api) || 0}</span>
+</button>`;
+    })
+    .slice(-12)
+    .join('');
+  el.hidden = false;
+  el.innerHTML = `${tabs}<button class="ptab add" data-act="newtab" title="New tab: stop tracking the current one and start a clean log here">+</button>`;
+}
+
+/** Hopping to another panel tab stops the one that was tracking. */
+async function hopToTab(id) {
+  const t = S.tab;
+  // Pick first, so the "sessions changed" refresh the stop triggers keeps this tab open.
+  S.manualPick = true;
+  S.sessionId = id;
+  if (t && t.session && t.session.id !== id) {
+    await chrome.runtime.sendMessage({ type: 'tab:stop', tabId: t.tabId });
+  }
+  await loadSessions();
+  await selectSession(id);
+  await refreshTabState();
 }
 
 /** The bar with Record / Screenshot / Pause for the current tab. */
@@ -268,18 +312,28 @@ function renderControls() {
   const t = S.tab;
   bar.hidden = false;
   syncAutoToggles();
+  const clear = S.session
+    ? `<button data-act="clear" title="Delete everything in this log${S.settings && S.settings.keepMediaOnClear ? ' except screenshots and video' : ''} and keep tracking">🗑 Clear</button>`
+    : '';
   if (!t) {
-    bar.innerHTML = `${autoSwitch()}<span class="spacer"></span>${IS_PANEL ? '<button data-act="open-full" class="ghost">Full view ↗</button>' : ''}`;
+    bar.innerHTML = `${autoSwitch()}${clear}<span class="spacer"></span>${IS_PANEL ? '<button data-act="open-full" class="ghost">Full view ↗</button>' : ''}`;
+    renderPanelTabs();
     return;
   }
   const full = IS_PANEL ? '<button data-act="open-full" class="ghost" title="Open the full dashboard in a tab">Full view ↗</button>' : '';
+  const viewingOld = S.session && t.trackable && (!t.session || t.session.id !== S.session.id) && (IS_PANEL ? S.session.tabId === t.tabId : true);
   if (!t.trackable) {
     bar.innerHTML = `${autoSwitch()}<span class="muted">Browser pages (edge://, chrome://, the extension store) can't be tracked. Open a website.</span><span class="spacer"></span>${full}`;
+  } else if (viewingOld) {
+    bar.innerHTML = `${autoSwitch()}<span class="muted">This tab is stopped.</span>
+<button data-act="resume" class="primary" title="Track into this log again (the tab that is tracking now stops)">▶ Resume</button>
+${clear}<span class="spacer"></span>${full}`;
   } else if (t.session) {
-    bar.innerHTML = `${autoSwitch()}<span class="live-badge">● Tracking this tab</span>
+    bar.innerHTML = `${autoSwitch()}<span class="live-badge">● Tracking</span>
+${clear}
 <button data-act="${t.recording ? 'stoprec' : 'record'}" class="${t.recording ? 'recording' : ''}" ${t.recordingElsewhere ? 'disabled title="Another tab is being recorded"' : ''}>${t.recording ? '■ Stop recording' : '● Record video'}</button>
 <button data-act="shot">Screenshot</button>
-<button data-act="pause" title="Stop tracking this tab until you resume">Pause</button>
+<button data-act="pause" title="Stop tracking until you press Resume">❚❚ Pause</button>
 <span class="spacer"></span>${full}`;
   } else {
     const why = t.paused ? 'Tracking is paused on this tab.' : S.settings && !S.settings.autoTrack ? 'Auto-tracking is off.' : 'Not tracking this tab yet.';
@@ -288,6 +342,7 @@ function renderControls() {
 <button data-act="track-reload" title="Reload so calls made while the page loads are captured too">Track &amp; reload</button>
 <span class="spacer"></span>${full}`;
   }
+  renderPanelTabs();
 }
 
 async function controlAction(act, button) {
@@ -296,8 +351,22 @@ async function controlAction(act, button) {
     chrome.tabs.create({ url: chrome.runtime.getURL('src/dashboard/dashboard.html') + (S.sessionId ? `?session=${encodeURIComponent(S.sessionId)}` : '') });
     return;
   }
+  if (act === 'clear') {
+    if (!S.sessionId) return;
+    if (button) button.disabled = true;
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'dash:clear', sessionId: S.sessionId });
+      if (!res || res.ok === false) toast((res && res.error) || 'Could not clear', true);
+      else toast(res.keepMedia ? 'Cleared. Screenshots and video kept.' : 'Cleared.' + (isLive() ? ' Still tracking.' : ''));
+    } finally {
+      if (button) button.disabled = false;
+    }
+    return;
+  }
   if (!t) return;
   const msg = {
+    newtab: { type: 'tab:new', tabId: t.tabId },
+    resume: { type: 'tab:resume', tabId: t.tabId, sessionId: S.sessionId },
     track: { type: 'tab:start', tabId: t.tabId },
     'track-reload': { type: 'tab:start', tabId: t.tabId, reload: true },
     pause: { type: 'tab:stop', tabId: t.tabId },
@@ -313,7 +382,13 @@ async function controlAction(act, button) {
     else if (res.warning) toast(res.warning, true);
     else if (act === 'shot') toast('Screenshot saved');
     else if (act === 'stoprec') toast('Recording saved. Open the Video view to watch it.');
-    if (act === 'track' || act === 'track-reload') S.manualPick = false;
+    else if (act === 'newtab') toast('New tab started. The previous one is stopped.');
+    else if (act === 'resume') toast('Resumed. Tracking into this tab again.');
+    if (act === 'track' || act === 'track-reload' || act === 'newtab' || act === 'resume') S.manualPick = false;
+    if (res && res.sessionId && (act === 'newtab' || act === 'resume')) {
+      await loadSessions();
+      await selectSession(res.sessionId);
+    }
   } finally {
     if (button) button.disabled = false;
     await refreshSessions();
@@ -1110,12 +1185,14 @@ function bindUi() {
   document.addEventListener('click', async (e) => {
     if (!e.target.closest('.menu')) $('#exportMenu').hidden = true;
     const t = e.target.closest(
-      '[data-act],[data-static],[data-type],[data-seek],[data-lightbox],[data-delete],[data-session],[data-close],[data-tab],[data-mode],[data-copy],[data-copy-text],[data-replay],[data-sort],[data-view],[data-status],[data-level],[data-export],[data-select]'
+      '[data-act],[data-ptab],[data-static],[data-type],[data-seek],[data-lightbox],[data-delete],[data-session],[data-close],[data-tab],[data-mode],[data-copy],[data-copy-text],[data-replay],[data-sort],[data-view],[data-status],[data-level],[data-export],[data-select]'
     );
     if (!t) return;
     const d = t.dataset;
     if (d.act) controlAction(d.act, t);
-    else if (d.static) {
+    else if (d.ptab) {
+      if (d.ptab !== S.sessionId || !isLive()) await hopToTab(d.ptab);
+    } else if (d.static) {
       if (S.expanded.has(d.static)) S.expanded.delete(d.static);
       else S.expanded.add(d.static);
       renderContent();
@@ -1263,6 +1340,13 @@ function bindUi() {
       scheduleRender();
     } else if (msg.type === 'sessions-changed') {
       refreshSessions();
+    } else if (msg.type === 'cleared' && msg.sessionId === S.sessionId) {
+      db.bySession('events', msg.sessionId).then((list) => {
+        S.events = new Map(list.map((e) => [e.id, e]));
+        S.selected = null;
+        S.videoFor = null;
+        render();
+      });
     }
   });
 
