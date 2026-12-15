@@ -57,9 +57,10 @@ export function hostOf(url) {
 
 export function statusClass(ev) {
   if (ev.phase !== 'end') return 'pending';
+  if (ev.aborted) return 'sx';
   if (ev.failed) return 'failed';
-  if (ev.type === 'beacon') return 's2';
-  const s = ev.status;
+  const s = ev.status || ev.browserStatus;
+  if (ev.type === 'beacon' && !s) return 's2';
   if (s >= 500) return 's5';
   if (s >= 400) return 's4';
   if (s >= 300) return 's3';
@@ -70,19 +71,59 @@ export function statusClass(ev) {
 export function statusLabel(ev) {
   if (ev.phase !== 'end') return 'pending';
   if (ev.failed) return ev.aborted ? 'aborted' : 'failed';
-  if (ev.type === 'beacon') return 'sent';
-  return String(ev.status ?? '—');
+  const s = ev.status || ev.browserStatus;
+  if (ev.type === 'beacon' && !s) return 'sent';
+  if (!s && ev.responseType === 'opaque') return 'opaque';
+  return String(s ?? '—');
 }
 
 export const isError = (ev) =>
-  (ev.kind === 'network' && ev.phase === 'end' && (ev.failed || ev.status >= 400)) ||
+  (ev.kind === 'network' && ev.phase === 'end' && ((ev.failed && !ev.aborted) || ev.status >= 400)) ||
   (ev.kind === 'console' && ev.level === 'error');
+
+/** Groups request types into filter categories. */
+export function categoryOf(ev) {
+  switch (ev.type) {
+    case 'fetch':
+    case 'xhr':
+    case 'beacon':
+    case 'ping':
+    case 'websocket':
+      return 'api';
+    case 'document':
+      return 'doc';
+    case 'script':
+      return 'js';
+    case 'stylesheet':
+      return 'css';
+    case 'image':
+      return 'img';
+    case 'font':
+      return 'font';
+    case 'media':
+      return 'media';
+    default:
+      return 'other';
+  }
+}
+
+/** Static files that are collapsed by default in the Steps view and the report. */
+export const isStatic = (ev) => ['js', 'css', 'img', 'font', 'media'].includes(categoryOf(ev));
+
+export function sentWith(ev) {
+  if (ev.type === 'fetch') return 'fetch()';
+  if (ev.type === 'beacon') return 'navigator.sendBeacon()';
+  if (ev.type === 'xhr') return ev.source === 'webRequest' ? 'Browser request outside page code (e.g. a Web Worker)' : 'XMLHttpRequest';
+  if (ev.type === 'document') return ev.isTop ? 'Page load (navigation / form post)' : 'Iframe load';
+  return `Loaded by the browser (${ev.type})`;
+}
 
 export function responseSize(ev) {
   const t = ev.timing;
   if (t && t.encodedBodySize) return t.encodedBodySize;
   if (ev.responseBody && ev.responseBody.size != null) return ev.responseBody.size;
-  return null;
+  const len = ev.responseHeaders && Number(ev.responseHeaders['content-length']);
+  return len >= 0 && !isNaN(len) ? len : null;
 }
 
 const VERBS = { click: 'Clicked', change: 'Changed', submit: 'Submitted', enter: 'Pressed Enter in' };

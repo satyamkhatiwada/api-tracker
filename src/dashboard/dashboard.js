@@ -21,6 +21,9 @@ import {
   tryParseJson,
   prettyText,
   queryParams,
+  categoryOf,
+  isStatic,
+  sentWith,
 } from '../shared/format.js';
 import { buildSteps, stepNumbers } from '../shared/steps.js';
 import { toHar, toHtmlReport, toJsonExport, parseImport, maskEvents, toCurl, toFetchSnippet } from '../shared/export.js';
@@ -50,6 +53,11 @@ const S = {
   videoFor: null,
   pendingSeek: null,
   settings: null,
+  type: 'all', // request category filter
+  expanded: new Set(), // steps whose static files are expanded
+  tab: null, // state of the tab the control bar acts on
+  manualPick: false,
+  lastFollowed: null,
 };
 const imageCache = new Map();
 let videoUrl = null;
@@ -84,26 +92,69 @@ async function selectSession(id) {
   $('#content').scrollTop = 0;
 }
 
+function clearSelection() {
+  S.sessionId = null;
+  S.session = null;
+  S.events = new Map();
+  S.selected = null;
+}
+
+/** Side panel: show the session of the tab the user is looking at. */
+const autoStarted = new Set();
 async function followActiveTab() {
+  let tab;
   try {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    const id = tab && S.active[tab.id];
-    if (id && id !== S.sessionId) await selectSession(id);
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   } catch {}
+  if (!tab) return;
+  const id = S.active[tab.id];
+  if (id && (id !== S.lastFollowed || !S.manualPick)) {
+    S.lastFollowed = id;
+    S.manualPick = false;
+    if (id !== S.sessionId) await selectSession(id);
+  } else if (!id && !S.manualPick && S.sessionId) {
+    clearSelection();
+    render();
+  }
+  await refreshTabState();
+  // Opening the panel on a page that was open before the extension was installed: attach now.
+  const t = S.tab;
+  if (!id && t && t.trackable && !t.paused && S.settings.autoTrack && !autoStarted.has(tab.id)) {
+    autoStarted.add(tab.id);
+    await chrome.runtime.sendMessage({ type: 'tab:start', tabId: tab.id });
+  }
+}
+
+/** The tab the control bar acts on: the active tab in the panel, the session's tab otherwise. */
+async function refreshTabState() {
+  let tabId = null;
+  if (IS_PANEL) {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      tabId = tab ? tab.id : null;
+    } catch {}
+  } else if (S.sessionId) {
+    const key = Object.keys(S.active).find((k) => S.active[k] === S.sessionId);
+    tabId = key != null ? Number(key) : null;
+  }
+  try {
+    S.tab = tabId != null ? await chrome.runtime.sendMessage({ type: 'tab:state', tabId }) : null;
+  } catch {
+    S.tab = null;
+  }
+  renderControls();
 }
 
 async function refreshSessions() {
   const prevRec = S.session && JSON.stringify(S.session.recording);
   await loadSessions();
-  if (S.sessionId && !S.sessions.some((s) => s.id === S.sessionId)) {
-    S.sessionId = null;
-    S.session = null;
-    S.events = new Map();
-    S.selected = null;
-  }
+  if (S.sessionId && !S.sessions.some((s) => s.id === S.sessionId)) clearSelection();
   if (S.sessionId) S.session = S.sessions.find((s) => s.id === S.sessionId);
   if (IS_PANEL) await followActiveTab();
-  if (!S.sessionId && S.sessions[0]) return selectSession(S.sessions[0].id);
+  else {
+    if (!S.sessionId && S.sessions[0]) return selectSession(S.sessions[0].id);
+    refreshTabState();
+  }
   if (S.session && JSON.stringify(S.session.recording) !== prevRec) S.videoFor = null;
   render();
 }
@@ -131,7 +182,9 @@ function haystack(ev) {
   return h;
 }
 const matchText = (ev) => !S.q || haystack(ev).includes(S.q);
+const matchType = (ev) => S.type === 'all' || (ev.kind === 'network' && categoryOf(ev) === S.type);
 function matchStatus(ev) {
+  if (!matchType(ev)) return false;
   if (S.status === 'all') return true;
   if (ev.kind !== 'network') return false;
   const c = statusClass(ev);
@@ -151,13 +204,17 @@ function render() {
 
 let renderTimer = null;
 let detailDirty = false;
+let contentDirty = false;
 function scheduleRender() {
   if (renderTimer) return;
   renderTimer = setTimeout(() => {
     renderTimer = null;
+    renderSessionList();
+    // Other tabs' sessions only update the sidebar counts.
+    if (!contentDirty) return;
+    contentDirty = false;
     S.steps = buildSteps([...S.events.values()]);
     S.stepNums = stepNumbers(S.steps);
-    renderSessionList();
     renderToolbar();
     renderContent();
     if (detailDirty) {
@@ -176,12 +233,69 @@ function renderSessionList() {
           return `<li class="${s.id === S.sessionId ? 'active' : ''}" data-session="${esc(s.id)}">
   <div class="s-name">${live.has(s.id) ? '<span class="dot live" title="Live"></span>' : ''}${esc(s.name)}</div>
   <div class="s-meta">${esc(hostOf(s.startUrl) || s.startUrl || '')} · ${fmtDate(s.startedAt)}</div>
-  <div class="s-stats"><span>${st.requests || 0} calls</span><span>${st.actions || 0} steps</span>${st.errors ? `<span class="bad">${st.errors} errors</span>` : ''}${s.recording && s.recording.status === 'saved' ? '<span>▶ video</span>' : ''}${s.imported ? '<span>imported</span>' : ''}</div>
+  <div class="s-stats"><span>${st.api || 0} API</span><span>${st.requests || 0} requests</span><span>${st.actions || 0} steps</span>${st.errors ? `<span class="bad">${st.errors} errors</span>` : ''}${s.recording && s.recording.status === 'saved' ? '<span>▶ video</span>' : ''}${s.imported ? '<span>imported</span>' : ''}</div>
   <button class="icon del" data-delete="${esc(s.id)}" title="Delete session">✕</button>
 </li>`;
         })
         .join('')
-    : '<li class="empty">No sessions yet. Click the API Tracker toolbar icon on any website and press <b>Start tracking</b>.</li>';
+    : '<li class="empty">No sessions yet. Open any website: it is tracked automatically.</li>';
+}
+
+/** The bar with Record / Screenshot / Pause for the current tab. */
+function renderControls() {
+  const bar = $('#controls');
+  const t = S.tab;
+  if (!t || (!IS_PANEL && !t.session)) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const full = IS_PANEL ? '<button data-act="open-full" class="ghost" title="Open the full dashboard in a tab">Full view ↗</button>' : '';
+  if (!t.trackable) {
+    bar.innerHTML = `<span class="muted">Browser pages (edge://, chrome://, the extension store) can't be tracked. Open a website.</span><span class="spacer"></span>${full}`;
+  } else if (t.session) {
+    bar.innerHTML = `<span class="live-badge">● Tracking this tab</span>
+<button data-act="${t.recording ? 'stoprec' : 'record'}" class="${t.recording ? 'recording' : ''}" ${t.recordingElsewhere ? 'disabled title="Another tab is being recorded"' : ''}>${t.recording ? '■ Stop recording' : '● Record video'}</button>
+<button data-act="shot">Screenshot</button>
+<button data-act="pause" title="Stop tracking this tab until you resume">Pause</button>
+<span class="spacer"></span>${full}`;
+  } else {
+    const why = t.paused ? 'Tracking is paused on this tab.' : S.settings && !S.settings.autoTrack ? 'Auto-tracking is off.' : 'Not tracking this tab yet.';
+    bar.innerHTML = `<span class="muted">${why}</span>
+<button data-act="track" class="primary">Track this tab</button>
+<button data-act="track-reload" title="Reload so calls made while the page loads are captured too">Track &amp; reload</button>
+<span class="spacer"></span>${full}`;
+  }
+}
+
+async function controlAction(act, button) {
+  const t = S.tab;
+  if (act === 'open-full') {
+    chrome.tabs.create({ url: chrome.runtime.getURL('src/dashboard/dashboard.html') + (S.sessionId ? `?session=${encodeURIComponent(S.sessionId)}` : '') });
+    return;
+  }
+  if (!t) return;
+  const msg = {
+    track: { type: 'tab:start', tabId: t.tabId },
+    'track-reload': { type: 'tab:start', tabId: t.tabId, reload: true },
+    pause: { type: 'tab:stop', tabId: t.tabId },
+    record: { type: 'rec:start', tabId: t.tabId },
+    stoprec: { type: 'rec:stop', tabId: t.tabId },
+    shot: { type: 'tab:screenshot', tabId: t.tabId },
+  }[act];
+  if (!msg) return;
+  if (button) button.disabled = true;
+  try {
+    const res = await chrome.runtime.sendMessage(msg);
+    if (!res || res.ok === false) toast((res && res.error) || 'Something went wrong', true);
+    else if (res.warning) toast(res.warning, true);
+    else if (act === 'shot') toast('Screenshot saved');
+    else if (act === 'stoprec') toast('Recording saved. Open the Video view to watch it.');
+    if (act === 'track' || act === 'track-reload') S.manualPick = false;
+  } finally {
+    if (button) button.disabled = false;
+    await refreshSessions();
+  }
 }
 
 function renderToolbar() {
@@ -195,7 +309,9 @@ function renderToolbar() {
     : '';
   $$('#views button').forEach((b) => b.classList.toggle('on', b.dataset.view === S.view));
   $$('#statusFilter button').forEach((b) => b.classList.toggle('on', b.dataset.status === S.status));
+  $$('#typeFilter button').forEach((b) => b.classList.toggle('on', b.dataset.type === S.type));
   $('#statusFilter').hidden = S.view === 'console' || S.view === 'video';
+  $('#typeFilter').hidden = S.view === 'console' || S.view === 'video';
   $('#exportBtn').disabled = !s;
   $('[data-export="video"]').disabled = !(s && s.recording && s.recording.blobId);
 
@@ -207,7 +323,8 @@ function renderToolbar() {
   const done = net.filter((e) => e.phase === 'end' && !e.failed && e.duration != null);
   const errors = [...S.events.values()].filter(isError).length;
   const avg = done.length ? done.reduce((sum, e) => sum + e.duration, 0) / done.length : null;
-  $('#summary').innerHTML = `<span>${net.length} calls</span><span>${S.steps.filter((x) => x.action).length} steps</span>${errors ? `<span class="bad">${errors} errors</span>` : ''}<span>avg ${fmtMs(avg)}</span>`;
+  const api = net.filter((e) => categoryOf(e) === 'api').length;
+  $('#summary').innerHTML = `<span><b>${api}</b> API</span><span>${net.length} requests</span><span>${S.steps.filter((x) => x.action).length} steps</span>${errors ? `<span class="bad">${errors} errors</span>` : ''}<span>avg ${fmtMs(avg)}</span>`;
 }
 
 function renderContent() {
@@ -231,15 +348,18 @@ function renderContent() {
 }
 
 function onboarding() {
+  if (IS_PANEL && S.tab && S.tab.trackable) {
+    return `<div class="empty-state small">${S.tab.paused ? 'Tracking is paused on this tab.' : 'This tab is not being tracked.'}<br>Press <b>Track this tab</b> above, or <b>Track &amp; reload</b> to also capture what the page loads at startup.</div>`;
+  }
   return `<div class="empty-state">
-  <h2>Track the API calls behind every click</h2>
+  <h2>See every request and API call behind every click</h2>
   <ol>
-    <li>Open the website you want to inspect.</li>
-    <li>Click the <b>API Tracker</b> icon in the toolbar (pin it from the puzzle-piece menu) and press <b>Start tracking</b>.</li>
-    <li>Use the site normally. Each click becomes a <b>step</b> with a screenshot, and the API calls it triggered appear under it, with payload, response and timing.</li>
-    <li>Export an <b>HTML report</b> or <b>HAR</b> to share with your team.</li>
+    <li>Open any website. It is tracked automatically (you can turn this off in Settings).</li>
+    <li>Click the <b>API Tracker</b> icon in the toolbar to open the live panel next to the page.</li>
+    <li>Click any request to see its payload, response, headers and timing. Each click on the page becomes a <b>step</b> with the calls it triggered.</li>
+    <li>Optional: <b>Record video</b> or turn on screenshots in Settings. Export an <b>HTML report</b> or <b>HAR</b> to share.</li>
   </ol>
-  <p class="muted">Shortcut: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> starts / stops tracking on the current tab.</p>
+  <p class="muted">Shortcut: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> pauses / resumes tracking on the current tab.</p>
 </div>`;
 }
 
@@ -301,15 +421,17 @@ function logRow(ev, background, withTime) {
 // ================================================================ view: steps
 function renderSteps() {
   const origin = S.session.startedAt;
-  const filtering = !!S.q || S.status !== 'all';
+  const filtering = !!S.q || S.status !== 'all' || S.type !== 'all';
   const out = [];
   for (const st of S.steps) {
     if (!st.action && !st.items.length) continue;
     let items = st.items;
     if (filtering) {
-      const actionHit = st.action && S.status === 'all' && S.q && matchText(st.action);
+      const actionHit = st.action && S.status === 'all' && S.type === 'all' && S.q && matchText(st.action);
       if (!actionHit) {
-        items = st.items.filter(({ ev }) => (ev.kind === 'network' ? matchStatus(ev) && matchText(ev) : S.status === 'all' && matchText(ev)));
+        items = st.items.filter(({ ev }) =>
+          ev.kind === 'network' ? matchStatus(ev) && matchText(ev) : S.status === 'all' && S.type === 'all' && matchText(ev)
+        );
         if (!items.length) continue;
       }
     }
@@ -327,12 +449,27 @@ function renderStep(st, items, origin) {
   const a = st.action;
   const rec = S.session.recording;
   const canSeek = a && rec && rec.blobId && a.ts >= rec.startedAt && a.ts <= (rec.stoppedAt || Infinity);
-  const calls = items.filter((i) => i.ev.kind === 'network').length;
+  const net = items.filter((i) => i.ev.kind === 'network');
+  const apiCalls = net.filter((i) => categoryOf(i.ev) === 'api').length;
   const errors = items.filter((i) => isError(i.ev)).length;
   const head = a
     ? `<span class="badge t-${esc(a.type)}">${esc(a.type)}</span><span class="step-title">${esc(actionSummary(a))}</span>`
-    : `<span class="badge t-load">load</span><span class="step-title">Before the first interaction</span>`;
-  const body = items
+    : `<span class="badge t-load">load</span><span class="step-title">Page load / before the first interaction</span>`;
+  // Static files (JS, CSS, images, fonts) are folded into one line unless expanded or filtered for.
+  const key = st.id || '__load';
+  const expanded = S.type !== 'all' || S.expanded.has(key);
+  const statics = S.type === 'all' ? net.filter((i) => isStatic(i.ev)) : [];
+  const shown = expanded ? items : items.filter((i) => !(i.ev.kind === 'network' && isStatic(i.ev)));
+  let staticRow = '';
+  if (statics.length) {
+    const counts = {};
+    for (const i of statics) counts[categoryOf(i.ev)] = (counts[categoryOf(i.ev)] || 0) + 1;
+    const label = Object.entries(counts)
+      .map(([k, n]) => `${n} ${k.toUpperCase()}`)
+      .join(', ');
+    staticRow = `<button class="static-row" data-static="${esc(key)}">${S.expanded.has(key) ? '▾ Hide' : '▸ Show'} ${plural(statics.length, 'static file')} <span class="muted">(${label})</span></button>`;
+  }
+  const body = shown
     .map(({ ev, attributed }) => {
       const bg = !!a && !attributed;
       if (ev.kind === 'network') return reqRow(ev, bg);
@@ -349,13 +486,13 @@ function renderStep(st, items, origin) {
     <header class="step-head"${a ? ` data-select="${esc(a.id)}"` : ''}>
       ${head}
       <span class="spacer"></span>
-      <span class="step-meta">${calls} call${calls === 1 ? '' : 's'}${errors ? ` · <b class="bad">${errors} error${errors === 1 ? '' : 's'}</b>` : ''}${a ? ` · +${fmtElapsed(a.ts - origin)} · ${fmtClock(a.ts)}` : ''}</span>
+      <span class="step-meta">${plural(apiCalls, 'API call')}${net.length > apiCalls ? ` · ${plural(net.length - apiCalls, 'other request')}` : ''}${errors ? ` · <b class="bad">${errors} error${errors === 1 ? '' : 's'}</b>` : ''}${a ? ` · +${fmtElapsed(a.ts - origin)} · ${fmtClock(a.ts)}` : ''}</span>
       ${canSeek ? `<button class="mini" data-seek="${a.ts}" title="Play the video from this step">▶ ${fmtElapsed(a.ts - rec.startedAt)}</button>` : ''}
     </header>
     ${a ? `<div class="step-sel"><code>${esc((a.target && a.target.selector) || '')}</code>${a.isTop ? '' : ' <span class="muted small">(inside an iframe)</span>'}</div>` : ''}
     <div class="step-grid${hasShot ? '' : ' no-shot'}">
       ${hasShot ? shotFigure(a, a.screenshotId, 'thumb') : ''}
-      <div class="items">${body || '<div class="muted small">No API calls linked to this step.</div>'}</div>
+      <div class="items">${body || (statics.length ? '' : '<div class="muted small">No requests linked to this step.</div>')}${staticRow}</div>
     </div>
   </div>
 </article>`;
@@ -376,6 +513,9 @@ const SORTERS = {
 function renderNetwork() {
   const all = [...S.events.values()].filter((e) => e.kind === 'network');
   const reqs = all.filter((e) => matchStatus(e) && matchText(e));
+  if (!reqs.length && all.length && S.type === 'api' && !S.q && S.status === 'all') {
+    return '<div class="empty-state small">No API (fetch / XHR) calls on this page yet. Many sites, such as WordPress pages, load content as full pages instead. Choose <b>All</b> or <b>Doc</b> to see those requests.</div>';
+  }
   const { key, dir } = S.sort;
   const val = SORTERS[key] || SORTERS.ts;
   reqs.sort((a, b) => {
@@ -677,8 +817,10 @@ ${kvRows([
   ['Response size', fmtBytes(responseSize(ev))],
   ['Content type', esc(ev.mime || '')],
   ['Started', `${fmtClock(ev.ts)} <span class="muted">(+${fmtElapsed(ev.ts - origin)})</span>`],
-  ['Sent with', ev.type === 'xhr' ? 'XMLHttpRequest' : ev.type === 'fetch' ? 'fetch()' : 'navigator.sendBeacon()'],
-  ['Redirected to', ev.redirected ? `<span class="mono break">${esc(ev.responseUrl)}</span>` : ''],
+  ['Sent with', esc(sentWith(ev))],
+  ['Remote IP', esc(ev.remoteIp || ev.ip || '')],
+  ['Served from cache', ev.fromCache ? 'yes' : ''],
+  ['Redirected to', ev.redirected || ev.redirectUrl ? `<span class="mono break">${esc(ev.redirectUrl || ev.responseUrl)}</span>` : ''],
   ['Frame', ev.isTop ? '' : `<span class="mono break">${esc(ev.pageUrl)}</span>`],
 ])}
 <div class="actions">
@@ -698,14 +840,25 @@ ${kvRows([
         ? '<p class="muted">Waiting for the response…</p>'
         : `<h4>Response body ${modeToggle()} <button class="mini" data-copy="response">Copy</button></h4>${bodyView(ev.responseBody, ev.failed ? `No response: ${esc(ev.error || 'failed')}` : 'No body')}`;
   } else if (S.detailTab === 'headers') {
-    body = `<h4>Request headers</h4>${kvTable(Object.entries(ev.requestHeaders || {}), 'None set by the page')}
-<p class="muted small">Only headers set by the page's code are shown. The browser adds others (cookies, user agent and so on) that pages can't read.</p>
+    const browserSide = ev.source === 'webRequest' || ev.browserRequestHeaders;
+    const reqHeaders = ev.browserRequestHeaders || ev.requestHeaders || {};
+    body = `<h4>Request headers</h4>${kvTable(Object.entries(reqHeaders), browserSide ? 'None' : 'None set by the page')}
+<p class="muted small">${
+      browserSide
+        ? 'As actually sent by the browser, including cookies.'
+        : "Only headers set by the page's code are shown. The browser adds others (cookies, user agent and so on) that pages can't read."
+    }</p>
+${ev.browserRequestHeaders && Object.keys(ev.requestHeaders || {}).length ? `<h4>Set by the page's code</h4>${kvTable(Object.entries(ev.requestHeaders))}` : ''}
 <h4>Response headers</h4>${kvTable(Object.entries(ev.responseHeaders || {}), ev.phase === 'end' ? 'None readable' : 'Waiting…')}
-<p class="muted small">For cross-origin calls the browser only exposes headers listed in <code>Access-Control-Expose-Headers</code>.</p>`;
+${ev.source === 'webRequest' ? '' : '<p class="muted small">For cross-origin calls the page can only read headers listed in <code>Access-Control-Expose-Headers</code>.</p>'}`;
   } else if (S.detailTab === 'timing') {
     body = timingView(ev);
   } else if (S.detailTab === 'initiator') {
-    body = `${triggerBlock(ev)}<h4>Call stack</h4>${ev.initiator ? `<pre class="code">${esc(ev.initiator)}</pre>` : '<p class="muted small">No stack captured.</p>'}
+    body = `${triggerBlock(ev)}<h4>Call stack</h4>${
+      ev.initiator
+        ? `<pre class="code">${esc(ev.initiator)}</pre>`
+        : `<p class="muted small">${ev.source === 'webRequest' ? `Requested by the browser itself${ev.initiatorOrigin ? ` (initiator: ${esc(ev.initiatorOrigin)})` : ''}, so there is no JavaScript stack.` : 'No stack captured.'}</p>`
+    }
 ${kvRows([['Page', `<span class="mono break">${esc(ev.pageUrl || '')}</span>`]])}`;
   }
   return `<div class="d-head">
@@ -935,11 +1088,20 @@ function bindUi() {
   document.addEventListener('click', async (e) => {
     if (!e.target.closest('.menu')) $('#exportMenu').hidden = true;
     const t = e.target.closest(
-      '[data-seek],[data-lightbox],[data-delete],[data-session],[data-close],[data-tab],[data-mode],[data-copy],[data-copy-text],[data-replay],[data-sort],[data-view],[data-status],[data-level],[data-export],[data-select]'
+      '[data-act],[data-static],[data-type],[data-seek],[data-lightbox],[data-delete],[data-session],[data-close],[data-tab],[data-mode],[data-copy],[data-copy-text],[data-replay],[data-sort],[data-view],[data-status],[data-level],[data-export],[data-select]'
     );
     if (!t) return;
     const d = t.dataset;
-    if (d.seek) {
+    if (d.act) controlAction(d.act, t);
+    else if (d.static) {
+      if (S.expanded.has(d.static)) S.expanded.delete(d.static);
+      else S.expanded.add(d.static);
+      renderContent();
+    } else if (d.type) {
+      S.type = d.type;
+      renderToolbar();
+      renderContent();
+    } else if (d.seek) {
       S.pendingSeek = Number(d.seek);
       if (S.view !== 'video') {
         S.view = 'video';
@@ -959,7 +1121,11 @@ function bindUi() {
         S.selected = null;
       }
       await refreshSessions();
-    } else if (d.session) selectSession(d.session);
+    } else if (d.session) {
+      S.manualPick = IS_PANEL;
+      await selectSession(d.session);
+      refreshTabState();
+    }
     else if ('close' in d) closeDetail();
     else if (d.tab) {
       S.detailTab = d.tab;
@@ -1070,6 +1236,7 @@ function bindUi() {
       if (msg.sessionId === S.sessionId) {
         for (const ev of msg.events) S.events.set(ev.id, ev);
         if (S.selected && msg.events.some((e) => e.id === S.selected || e.actionId === S.selected)) detailDirty = true;
+        contentDirty = true;
       }
       scheduleRender();
     } else if (msg.type === 'sessions-changed') {
@@ -1082,7 +1249,10 @@ function bindUi() {
   });
 
   if (IS_PANEL) {
-    chrome.tabs.onActivated.addListener(() => followActiveTab());
+    chrome.tabs.onActivated.addListener(() => {
+      S.manualPick = false;
+      followActiveTab();
+    });
   }
 
   // Keep the elapsed time of a live session ticking.
@@ -1096,6 +1266,11 @@ async function init() {
   bindUi();
   S.settings = await getSettings();
   await loadSessions();
+  if (IS_PANEL) {
+    render();
+    await followActiveTab();
+    return;
+  }
   let id = params.get('session');
   if (!id || !S.sessions.some((s) => s.id === id)) {
     id = null;
@@ -1107,6 +1282,7 @@ async function init() {
   if (!id && S.sessions[0]) id = S.sessions[0].id;
   if (id) await selectSession(id);
   else render();
+  refreshTabState();
 }
 
 init();

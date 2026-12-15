@@ -27,7 +27,6 @@ for (const file of walk(join(root, 'src')).filter((f) => f.endsWith('.js'))) {
 const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
 const refs = [
   manifest.background.service_worker,
-  manifest.action.default_popup,
   manifest.side_panel.default_path.split('?')[0],
   ...Object.values(manifest.icons),
   ...manifest.content_scripts.flatMap((c) => c.js),

@@ -1,34 +1,66 @@
 // API Tracker: background service worker.
-// Owns sessions, stores events, takes screenshots and drives the tab recorder.
+//
+// Two capture sources feed each tab's session:
+//   1. the page hook (injected.js): fetch / XHR / beacon with bodies, user actions, console
+//   2. chrome.webRequest: every request the browser makes for the tab (page loads,
+//      scripts, CSS, images, form posts, worker calls) with real headers, status, IP
+// API calls seen by both are merged: the page record keeps the bodies and gains the
+// browser's real request headers.
 
 import { db } from '../shared/db.js';
-import { uid, sleep, getSettings, saveSettings, pageConfig } from '../shared/util.js';
+import { uid, sleep, getSettings, migrateSettings, pageConfig } from '../shared/util.js';
+import { hostOf, categoryOf } from '../shared/format.js';
 
 const OFFSCREEN_URL = 'src/offscreen/offscreen.html';
+const DASHBOARD_URL = 'src/dashboard/dashboard.html';
 const TRACKABLE = /^(https?|file):/i;
 
-// ------------------------------------------------------------------ state
-// tabId -> sessionId. Kept in storage.session so it survives service-worker restarts.
-async function getActive() {
-  const { active = {} } = await chrome.storage.session.get('active');
-  return active;
+// ------------------------------------------------------------------ cached state
+// tabId -> sessionId, persisted in storage.session so it survives worker restarts.
+let activeP = null;
+const loadActive = () => (activeP ||= chrome.storage.session.get('active').then(({ active = {} }) => active));
+async function mutateActive(fn) {
+  const a = await loadActive();
+  fn(a);
+  await chrome.storage.session.set({ active: a });
 }
-async function setActive(active) {
-  await chrome.storage.session.set({ active });
+const sessionForTab = async (tabId) => (await loadActive())[tabId] || null;
+
+// Tabs where the user pressed "Pause": auto-tracking leaves them alone.
+let pausedP = null;
+const loadPaused = () => (pausedP ||= chrome.storage.session.get('paused').then(({ paused = [] }) => new Set(paused)));
+async function setPaused(tabId, on) {
+  const p = await loadPaused();
+  if (on) p.add(tabId);
+  else p.delete(tabId);
+  await chrome.storage.session.set({ paused: [...p] });
 }
-async function sessionForTab(tabId) {
-  return (await getActive())[tabId] || null;
-}
+
+let settingsP = null;
+const settings = () => (settingsP ||= getSettings());
+
 async function getRecording() {
   const { recording = null } = await chrome.storage.session.get('recording');
   return recording;
 }
 
-// All session writes go through this queue so concurrent updates never overwrite each other.
+// All event and session writes go through this queue so updates never overwrite each other.
 let chain = Promise.resolve();
 function serial(fn) {
   const p = chain.then(fn);
   chain = p.catch((e) => console.warn('[api-tracker]', e));
+  return p;
+}
+
+// Session creation / switching is serialised per tab.
+const tabLocks = new Map();
+function withTabLock(tabId, fn) {
+  const prev = tabLocks.get(tabId) || Promise.resolve();
+  const p = prev.then(() => fn());
+  tabLocks.set(
+    tabId,
+    p.catch(() => {})
+  );
   return p;
 }
 
@@ -46,11 +78,38 @@ function broadcast(msg) {
   chrome.runtime.sendMessage(msg).catch(() => {});
 }
 
+function compileIgnore(list) {
+  return list
+    .map((p) => {
+      const m = /^\/(.+)\/([a-z]*)$/.exec(p);
+      if (!m) return p;
+      try {
+        return new RegExp(m[1], m[2]);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+let ignoreRules = [];
+async function refreshIgnore() {
+  ignoreRules = compileIgnore(pageConfig(await settings()).ignorePatterns);
+}
+const ignoredUrl = (url) => ignoreRules.some((r) => (typeof r === 'string' ? url.includes(r) : r.test(url)));
+
+function isExcluded(host, s) {
+  return String(s.excludeHosts || '')
+    .split('\n')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean)
+    .some((h) => host === h || host.endsWith('.' + h));
+}
+
 // ------------------------------------------------------------------ page config
 async function pushConfig(tabId, enabled) {
-  const settings = pageConfig(await getSettings());
+  const cfg = pageConfig(await settings());
   try {
-    await chrome.tabs.sendMessage(tabId, { type: 'config', enabled, settings });
+    await chrome.tabs.sendMessage(tabId, { type: 'config', enabled, settings: cfg });
     return true;
   } catch {
     // No content script: the page was open before the extension was installed or reloaded.
@@ -79,119 +138,426 @@ async function injectInto(tabId) {
 }
 
 // ------------------------------------------------------------------ sessions
-async function startSession(tabId, opts = {}) {
-  const tab = await chrome.tabs.get(tabId);
-  if (!TRACKABLE.test(tab.url || '')) {
-    throw new Error('This page cannot be tracked. Only http(s) and file pages are supported.');
-  }
-  const active = await getActive();
-  if (active[tabId]) return { ok: true, sessionId: active[tabId] };
-  if (typeof opts.screenshots === 'boolean') await saveSettings({ screenshotOnAction: opts.screenshots });
+const emptyStats = () => ({ requests: 0, api: 0, actions: 0, errors: 0, screenshots: 0 });
 
-  let host = '';
-  try {
-    host = new URL(tab.url).host;
-  } catch {}
+/**
+ * Makes sure the tab has a session if it should.
+ * topLevel: the URL is the tab's top document; an automatic session moves to a new
+ * session when the site (host) changes. manual: the user asked, so ignore auto settings.
+ */
+async function ensureInner(tabId, url, { manual = false, topLevel = false } = {}) {
+  const existing = await sessionForTab(tabId);
+  const trackable = TRACKABLE.test(url || '');
+  if (existing) {
+    if (!topLevel || manual || !trackable) return existing;
+    const s = await db.get('sessions', existing);
+    const host = hostOf(url);
+    if (!s || !s.auto || !host || s.host === host) return existing;
+    await stopSession(tabId); // new website in this tab: start a fresh session for it
+  }
+  if (!trackable) return null;
+  if (!manual) {
+    const s = await settings();
+    if (!s.autoTrack || (await loadPaused()).has(tabId) || isExcluded(hostOf(url), s)) return null;
+  }
+  return createSession(tabId, url, { auto: !manual });
+}
+const ensureSession = (tabId, url, opts) => withTabLock(tabId, () => ensureInner(tabId, url, opts));
+
+async function createSession(tabId, url, { auto }) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const host = hostOf(url);
   const session = {
     id: uid('s_'),
-    name: (opts.name || '').trim() || `${host || 'Session'} · ${new Date().toLocaleString()}`,
+    name: `${host || 'Session'} · ${new Date().toLocaleString()}`,
+    auto,
+    host,
     tabId,
-    startUrl: tab.url,
-    title: tab.title,
+    startUrl: url,
+    title: tab && tab.url === url ? tab.title : '',
     startedAt: Date.now(),
     endedAt: null,
     userAgent: navigator.userAgent,
-    stats: { requests: 0, actions: 0, errors: 0, screenshots: 0 },
+    stats: emptyStats(),
     recording: null,
   };
   await db.put('sessions', session);
-  active[tabId] = session.id;
-  await setActive(active);
-
-  const attached = await pushConfig(tabId, true);
+  await mutateActive((a) => {
+    a[tabId] = session.id;
+  });
   updateBadge(tabId, session);
   broadcast({ type: 'sessions-changed' });
-
-  let warning;
-  if (!attached) warning = 'Could not attach to this page. Reload it to start capturing.';
-  if (opts.record) {
-    try {
-      await startRecording(tabId, session.id);
-    } catch (e) {
-      warning = 'Recording failed: ' + (e.message || e);
-    }
-  }
-  if (opts.reload) chrome.tabs.reload(tabId);
-  return { ok: true, sessionId: session.id, warning };
+  if (auto) pruneAutoSessions();
+  return session.id;
 }
 
-async function stopSession(tabId) {
-  const active = await getActive();
-  const sessionId = active[tabId];
-  if (!sessionId) return { ok: true };
-  delete active[tabId];
-  await setActive(active);
+const isEmptySession = (s) => {
+  const st = s.stats || {};
+  return !st.requests && !st.actions && !st.screenshots && !st.errors && !s.recording;
+};
 
-  const rec = await stopRecording(sessionId).catch(() => null);
-  await pushConfig(tabId, false).catch(() => {});
-  await updateSession(sessionId, (s) => {
-    s.endedAt = Date.now();
-    if (rec) s.recording = rec;
+async function stopSession(tabId, { pause = false } = {}) {
+  if (pause) await setPaused(tabId, true);
+  const sessionId = await sessionForTab(tabId);
+  if (!sessionId) return { ok: true };
+  await mutateActive((a) => {
+    delete a[tabId];
   });
+  const rec = await stopRecording(sessionId).catch(() => null);
+  if (pause) await pushConfig(tabId, false).catch(() => {});
+  const s = await updateSession(sessionId, (x) => {
+    x.endedAt = Date.now();
+    if (rec) x.recording = rec;
+  });
+  if (s && s.auto && isEmptySession(s)) await serial(() => db.deleteSession(s.id));
   chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
   broadcast({ type: 'sessions-changed' });
   return { ok: true, sessionId };
 }
 
+async function startManual(tabId, { reload = false, record = false } = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!TRACKABLE.test(tab.url || '')) {
+    throw new Error('This page cannot be tracked. Only http(s) and file pages are supported.');
+  }
+  await setPaused(tabId, false);
+  const sessionId = await ensureSession(tabId, tab.url, { manual: true });
+  const attached = await pushConfig(tabId, true);
+  let warning;
+  if (record) {
+    try {
+      await startRecording(tabId, sessionId);
+    } catch (e) {
+      warning = 'Recording failed: ' + (e.message || e);
+    }
+  }
+  if (reload) chrome.tabs.reload(tabId);
+  else if (!attached) warning = warning || 'Could not attach to this page. Reload it to start capturing.';
+  return { ok: true, sessionId, warning };
+}
+
+async function pruneAutoSessions() {
+  const keep = Math.max(1, Number((await settings()).keepAutoSessions) || 30);
+  const live = new Set(Object.values(await loadActive()));
+  const old = (await db.all('sessions'))
+    .filter((s) => s.auto && !live.has(s.id))
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .slice(keep);
+  for (const s of old) await serial(() => db.deleteSession(s.id));
+  if (old.length) broadcast({ type: 'sessions-changed' });
+}
+
 /** Closes sessions left open by a browser restart or extension reload. */
 async function closeDanglingSessions() {
-  const active = new Set(Object.values(await getActive()));
+  const live = new Set(Object.values(await loadActive()));
   for (const s of await db.all('sessions')) {
-    if (!s.endedAt && !active.has(s.id)) {
-      await updateSession(s.id, (x) => {
-        x.endedAt = x.lastEventAt || x.startedAt;
-        if (x.recording && x.recording.status === 'recording') x.recording = { status: 'lost' };
-      });
+    if (s.endedAt || live.has(s.id)) continue;
+    if (s.auto && isEmptySession(s)) {
+      await serial(() => db.deleteSession(s.id));
+      continue;
     }
+    await updateSession(s.id, (x) => {
+      x.endedAt = x.lastEventAt || x.startedAt;
+      if (x.recording && x.recording.status === 'recording') x.recording = { status: 'lost' };
+    });
   }
 }
 
 // ------------------------------------------------------------------ ingest
-function ingest(events, sender) {
-  return serial(async () => {
-    const tabId = sender.tab && sender.tab.id;
-    if (tabId == null || !Array.isArray(events)) return;
-    const sessionId = await sessionForTab(tabId);
-    if (!sessionId) return;
-    const session = await db.get('sessions', sessionId);
-    if (!session) return;
+const lastAction = new Map(); // tabId -> { id, ts }
+const pageNet = new Map(); // "tab method url" -> [{ id, ts, matched }]  (page-hook calls, for merging)
+const wrExtras = new Map(); // page event id -> browser-side details to merge in
 
-    const stored = [];
+const netKey = (tabId, method, url) => `${tabId} ${method} ${String(url).split('#')[0]}`;
+
+function indexPageNet(tabId, ev) {
+  if (ev.phase !== 'start') return;
+  const key = netKey(tabId, ev.method, ev.url);
+  const cutoff = Date.now() - 60000;
+  const list = (pageNet.get(key) || []).filter((c) => c.ts > cutoff);
+  list.push({ id: ev.id, ts: ev.ts, matched: false });
+  pageNet.set(key, list);
+  if (pageNet.size > 3000) {
+    for (const [k, l] of pageNet) if (!l.some((c) => c.ts > cutoff)) pageNet.delete(k);
+  }
+}
+
+/** Stores events for a tab. ctx: { tabId, frameId? }. Events may carry their own sessionId. */
+function ingest(events, ctx) {
+  return serial(async () => {
+    const tabId = ctx.tabId;
+    if (tabId == null || !Array.isArray(events)) return;
+    const current = await sessionForTab(tabId);
+    const groups = new Map();
     for (const ev of events) {
       if (!ev || typeof ev.id !== 'string' || typeof ev.kind !== 'string') continue;
-      ev.sessionId = sessionId;
-      ev.frameId = sender.frameId ?? 0;
-      ev.isTop = ev.frameId === 0;
-      if (ev.kind === 'network') {
-        if (ev.phase === 'start') session.stats.requests++;
-        else if (ev.failed || ev.status >= 400) session.stats.errors++;
-      } else if (ev.kind === 'action') session.stats.actions++;
-      else if (ev.kind === 'console' && ev.level === 'error') session.stats.errors++;
-      stored.push(ev);
+      const sid = ev.sessionId || current;
+      if (!sid) continue;
+      ev.sessionId = sid;
+      if (ctx.frameId != null) {
+        ev.frameId = ctx.frameId;
+        ev.isTop = ctx.frameId === 0;
+      }
+      if (!groups.has(sid)) groups.set(sid, []);
+      groups.get(sid).push(ev);
     }
-    if (!stored.length) return;
-    await db.putMany('events', stored);
-    session.lastEventAt = Date.now();
-    await db.put('sessions', session);
-    broadcast({ type: 'live', sessionId, events: stored, stats: session.stats });
-    updateBadge(tabId, session);
-
-    const settings = await getSettings();
-    if (settings.screenshotOnAction) {
-      for (const ev of stored) if (ev.kind === 'action') queueScreenshot(tabId, sessionId, ev.id, 'action');
+    const s = await settings();
+    for (const [sid, list] of groups) {
+      const session = await db.get('sessions', sid);
+      if (!session) continue;
+      const st = { ...emptyStats(), ...session.stats };
+      for (const ev of list) {
+        if (ev.kind === 'network') {
+          if (!ev.source) ev.source = 'page';
+          if (ev.phase === 'start' || ev.single) {
+            st.requests++;
+            if (categoryOf(ev) === 'api') st.api++;
+          }
+          if (ev.phase === 'end' && ((ev.failed && !ev.aborted) || ev.status >= 400)) st.errors++;
+          if (ev.source === 'page') indexPageNet(tabId, ev);
+          const extra = wrExtras.get(ev.id);
+          if (extra) {
+            Object.assign(ev, extra);
+            if (ev.phase === 'end') wrExtras.delete(ev.id);
+          }
+        } else if (ev.kind === 'action') {
+          st.actions++;
+          lastAction.set(tabId, { id: ev.id, ts: ev.ts });
+        } else if (ev.kind === 'console' && ev.level === 'error') st.errors++;
+      }
+      session.stats = st;
+      await db.putMany('events', list);
+      session.lastEventAt = Date.now();
+      await db.put('sessions', session);
+      broadcast({ type: 'live', sessionId: sid, events: list, stats: st });
+      if (sid === current) {
+        updateBadge(tabId, session);
+        if (s.screenshotOnAction) {
+          for (const ev of list) if (ev.kind === 'action') queueScreenshot(tabId, sid, ev.id, 'action');
+        }
+      }
     }
   });
 }
+
+// ------------------------------------------------------------------ webRequest capture
+const RTYPE = {
+  main_frame: 'document',
+  sub_frame: 'document',
+  stylesheet: 'stylesheet',
+  script: 'script',
+  image: 'image',
+  imageset: 'image',
+  font: 'font',
+  media: 'media',
+  xmlhttprequest: 'xhr',
+  ping: 'ping',
+  websocket: 'websocket',
+};
+// fetch/XHR/beacons are usually also seen by the page hook: hold them and try to merge.
+const HELD = new Set(['xhr', 'ping']);
+const wrRecs = new Map(); // requestId -> record
+let wrChain = Promise.resolve();
+
+function hdrs(list) {
+  const out = {};
+  for (const h of list || []) {
+    const k = h.name.toLowerCase();
+    const v = h.value != null ? h.value : '';
+    out[k] = k in out ? `${out[k]}${k === 'set-cookie' ? '\n' : ', '}${v}` : v;
+  }
+  return out;
+}
+
+const statusTextOf = (line) => (line ? String(line).replace(/^\S+\s+\d+\s*/, '') : '');
+
+async function wrBody(rb) {
+  if (!rb) return null;
+  if (rb.error) return { kind: 'error', error: rb.error };
+  if (rb.formData) {
+    return {
+      kind: 'formdata',
+      fields: Object.entries(rb.formData).flatMap(([k, vs]) => vs.map((v) => [k, String(v)])),
+    };
+  }
+  if (rb.raw) {
+    const max = pageConfig(await settings()).maxBodySize;
+    const parts = rb.raw.filter((p) => p.bytes);
+    const files = rb.raw.filter((p) => p.file).map((p) => p.file);
+    const size = parts.reduce((s, p) => s + p.bytes.byteLength, 0);
+    if (!parts.length) return files.length ? { kind: 'text', text: `[files] ${files.join(', ')}`, size: 0 } : null;
+    const buf = new Uint8Array(Math.min(size, max));
+    let off = 0;
+    for (const p of parts) {
+      const chunk = new Uint8Array(p.bytes, 0, Math.min(p.bytes.byteLength, buf.length - off));
+      buf.set(chunk, off);
+      off += chunk.length;
+      if (off >= buf.length) break;
+    }
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      return { kind: 'text', text, size, truncated: size > max || undefined };
+    } catch {
+      return { kind: 'binary', size };
+    }
+  }
+  return null;
+}
+
+// Batched writes of webRequest records, one transaction per tab every 250 ms.
+let wrBuffer = [];
+let wrTimer = null;
+function queueWr(rec) {
+  wrBuffer.push({ ...rec });
+  if (!wrTimer) {
+    wrTimer = setTimeout(() => {
+      wrTimer = null;
+      const batch = wrBuffer;
+      wrBuffer = [];
+      const byTab = new Map();
+      for (const r of batch) {
+        if (!byTab.has(r.tabId)) byTab.set(r.tabId, []);
+        byTab.get(r.tabId).push(r);
+      }
+      for (const [tabId, list] of byTab) ingest(list, { tabId });
+    }, 250);
+  }
+}
+
+function scheduleMatch(rec) {
+  setTimeout(async () => {
+    const merged = await serial(async () => {
+      const list = pageNet.get(netKey(rec.tabId, rec.method, rec.url)) || [];
+      const cand = list.find((c) => !c.matched && Math.abs(c.ts - rec.ts) < 5000);
+      if (!cand) return false;
+      cand.matched = true;
+      const extra = {
+        browserRequestHeaders: rec.requestHeaders,
+        browserStatus: rec.status || undefined,
+        remoteIp: rec.ip,
+        fromCache: rec.fromCache || undefined,
+      };
+      if (wrExtras.size > 5000) wrExtras.clear();
+      wrExtras.set(cand.id, extra);
+      const ev = await db.get('events', cand.id);
+      if (ev) {
+        Object.assign(ev, extra);
+        await db.put('events', ev);
+        broadcast({ type: 'live', sessionId: ev.sessionId, events: [ev] });
+      }
+      return true;
+    });
+    if (!merged) {
+      // Not made by page code we hooked (e.g. a Web Worker, or a page opened before install).
+      rec.single = true;
+      queueWr(rec);
+    }
+  }, 1500);
+}
+
+function finishWr(rec, ts) {
+  wrRecs.delete(rec.requestId);
+  rec.phase = 'end';
+  rec.duration = Math.max(0, ts - rec.ts);
+  if (rec.ttfb == null && !rec.failed) rec.ttfb = rec.duration;
+  if (!rec.failed) {
+    rec.responseBody = {
+      kind: 'skipped',
+      reason:
+        rec.type === 'xhr' || rec.type === 'ping'
+          ? 'This call was made outside the page code API Tracker can hook (for example in a Web Worker), so its body is not readable.'
+          : `Response bodies are captured for API calls (fetch / XHR). This ${rec.type} was loaded by the browser itself, which extensions cannot read.`,
+    };
+  }
+  if (HELD.has(rec.type)) scheduleMatch(rec);
+  else queueWr(rec);
+}
+
+async function handleWr(phase, d) {
+  if (phase === 'before') {
+    if (d.type === 'main_frame') await ensureSession(d.tabId, d.url, { topLevel: true });
+    const sessionId = await sessionForTab(d.tabId);
+    if (!sessionId || ignoredUrl(d.url)) return;
+    const s = await settings();
+    const ts = Math.round(d.timeStamp);
+    const rec = {
+      kind: 'network',
+      id: uid('w_'),
+      source: 'webRequest',
+      requestId: d.requestId,
+      sessionId,
+      tabId: d.tabId,
+      frameId: d.frameId,
+      isTop: d.frameId === 0,
+      phase: 'start',
+      type: RTYPE[d.type] || 'other',
+      method: d.method,
+      url: d.url,
+      pageUrl: d.documentUrl || d.initiator,
+      initiatorOrigin: d.initiator,
+      ts,
+      status: null,
+      requestHeaders: {},
+      requestBody: await wrBody(d.requestBody),
+    };
+    const la = lastAction.get(d.tabId);
+    if (la && ts - la.ts >= -50 && ts - la.ts <= s.actionWindowMs) {
+      rec.actionId = la.id;
+      rec.attribution = 'medium';
+      rec.sinceActionMs = Math.max(0, ts - la.ts);
+    }
+    wrRecs.set(d.requestId, rec);
+    if (!HELD.has(rec.type)) queueWr(rec);
+    return;
+  }
+  const rec = wrRecs.get(d.requestId);
+  if (!rec) return;
+  const ts = Math.round(d.timeStamp);
+  if (phase === 'headers') {
+    rec.requestHeaders = hdrs(d.requestHeaders);
+  } else if (phase === 'response') {
+    rec.status = d.statusCode;
+    rec.statusText = statusTextOf(d.statusLine);
+    rec.responseHeaders = hdrs(d.responseHeaders);
+    rec.mime = rec.responseHeaders['content-type'] || '';
+    rec.ttfb = Math.max(0, ts - rec.ts);
+  } else if (phase === 'redirect') {
+    rec.status = d.statusCode;
+    rec.statusText = statusTextOf(d.statusLine);
+    if (d.responseHeaders) rec.responseHeaders = hdrs(d.responseHeaders);
+    rec.redirectUrl = d.redirectUrl;
+    rec.ip = d.ip;
+    rec.fromCache = d.fromCache || undefined;
+    finishWr(rec, ts);
+  } else if (phase === 'done') {
+    rec.status = d.statusCode;
+    rec.statusText = statusTextOf(d.statusLine);
+    if (d.responseHeaders) rec.responseHeaders = hdrs(d.responseHeaders);
+    rec.mime = rec.mime || (rec.responseHeaders && rec.responseHeaders['content-type']) || '';
+    rec.ip = d.ip;
+    rec.fromCache = d.fromCache || undefined;
+    finishWr(rec, ts);
+  } else if (phase === 'error') {
+    rec.failed = true;
+    rec.error = d.error;
+    rec.aborted = d.error === 'net::ERR_ABORTED' || undefined;
+    finishWr(rec, ts);
+  }
+}
+
+function onWr(phase) {
+  return (d) => {
+    if (d.tabId < 0) return;
+    wrChain = wrChain.then(() => handleWr(phase, d)).catch((e) => console.warn('[api-tracker] webRequest', e));
+  };
+}
+const WR_FILTER = { urls: ['<all_urls>'] };
+chrome.webRequest.onBeforeRequest.addListener(onWr('before'), WR_FILTER, ['requestBody']);
+chrome.webRequest.onSendHeaders.addListener(onWr('headers'), WR_FILTER, ['requestHeaders', 'extraHeaders']);
+chrome.webRequest.onHeadersReceived.addListener(onWr('response'), WR_FILTER, ['responseHeaders', 'extraHeaders']);
+chrome.webRequest.onBeforeRedirect.addListener(onWr('redirect'), WR_FILTER, ['responseHeaders', 'extraHeaders']);
+chrome.webRequest.onCompleted.addListener(onWr('done'), WR_FILTER, ['responseHeaders', 'extraHeaders']);
+chrome.webRequest.onErrorOccurred.addListener(onWr('error'), WR_FILTER);
 
 // ------------------------------------------------------------------ screenshots
 // captureVisibleTab is limited to ~2 calls per second, so captures are queued.
@@ -208,7 +574,7 @@ function queueScreenshot(tabId, sessionId, actionId, reason) {
       if (wait > 0) await sleep(wait);
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (!tab || !tab.active) return null; // only the visible tab can be captured
-      const { screenshotQuality } = await getSettings();
+      const { screenshotQuality } = await settings();
       const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
         format: 'jpeg',
         quality: Math.min(100, Math.max(10, Number(screenshotQuality) || 70)),
@@ -264,13 +630,23 @@ async function startRecording(tabId, sessionId) {
     if (current.sessionId === sessionId) return;
     throw new Error('Another tab is already being recorded.');
   }
-  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+  let streamId;
+  try {
+    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+  } catch (e) {
+    throw new Error(
+      /invoked|activeTab/i.test(String(e.message))
+        ? 'The browser only allows recording right after you click the API Tracker toolbar icon on this tab. Click the icon, then press Record.'
+        : e.message || String(e)
+    );
+  }
   await ensureOffscreen();
   const res = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'rec-start', streamId, sessionId });
   if (!res || !res.ok) throw new Error((res && res.error) || 'Could not start the recorder');
   await chrome.storage.session.set({ recording: { sessionId, tabId } });
   const s = await updateSession(sessionId, (x) => {
     x.recording = { status: 'recording', startedAt: res.startedAt };
+    x.auto = false; // a recorded session is worth keeping
   });
   if (s) updateBadge(tabId, s);
   broadcast({ type: 'sessions-changed' });
@@ -315,11 +691,13 @@ async function onRecordingEnded(msg) {
 // ------------------------------------------------------------------ badge
 async function updateBadge(tabId, session) {
   try {
-    const n = session.stats.requests;
+    const st = session.stats || {};
+    const n = st.api || 0;
     const rec = await getRecording();
     const recording = rec && rec.tabId === tabId;
     await chrome.action.setBadgeBackgroundColor({ tabId, color: recording ? '#dc2626' : '#4f46e5' });
-    await chrome.action.setBadgeText({ tabId, text: n > 999 ? '999+' : n ? String(n) : recording ? 'REC' : 'ON' });
+    await chrome.action.setBadgeText({ tabId, text: recording ? 'REC' : n > 999 ? '999+' : n ? String(n) : '' });
+    await chrome.action.setTitle({ tabId, title: `API Tracker: ${n} API calls, ${st.requests || 0} requests on this page` });
   } catch {
     /* tab gone */
   }
@@ -329,27 +707,32 @@ async function updateBadge(tabId, session) {
 async function replayRequest({ eventId }) {
   const ev = await db.get('events', eventId);
   if (!ev || ev.kind !== 'network') throw new Error('Request not found');
-  const active = await getActive();
+  const active = await loadActive();
   const tabKey = Object.keys(active).find((k) => active[k] === ev.sessionId);
-  if (!tabKey) throw new Error('This session is not live. Start tracking the tab again to replay requests.');
+  if (!tabKey) throw new Error('This session is not live. Open the page again to replay requests.');
   const b = ev.requestBody;
   const bodyText = b && b.text != null ? b.text : null;
   const fields = b && b.kind === 'formdata' ? b.fields : null;
+  const headers = { ...(ev.requestHeaders || {}) };
+  // Headers the browser sets itself cannot (and should not) be replayed from script.
+  for (const k of Object.keys(headers)) {
+    if (/^(cookie|host|origin|referer|user-agent|content-length|connection|accept-encoding|sec-|proxy-)/i.test(k)) delete headers[k];
+  }
   const [res] = await chrome.scripting.executeScript({
     target: { tabId: Number(tabKey) },
     world: 'MAIN',
-    args: [ev.url, ev.method, ev.requestHeaders || {}, bodyText, fields],
-    func: async (url, method, headers, body, formFields) => {
+    args: [ev.url, ev.method, headers, bodyText, fields],
+    func: async (url, method, hdr, body, formFields) => {
       let payload = body;
       if (formFields) {
         payload = new FormData();
         for (const [k, v] of formFields) if (typeof v === 'string') payload.append(k, v);
-        delete headers['content-type'];
+        delete hdr['content-type'];
       }
       try {
         const r = await fetch(url, {
           method,
-          headers,
+          headers: hdr,
           body: /^(GET|HEAD)$/i.test(method) ? undefined : payload,
           credentials: 'include',
         });
@@ -370,38 +753,44 @@ async function tabState(tabId) {
   const rec = await getRecording();
   return {
     ok: true,
+    tabId,
     trackable: !!tab && TRACKABLE.test(tab.url || ''),
     url: tab && tab.url,
     title: tab && tab.title,
     session,
+    paused: (await loadPaused()).has(tabId),
     recording: !!rec && rec.tabId === tabId,
     recordingElsewhere: !!rec && rec.tabId !== tabId,
-    settings: await getSettings(),
   };
 }
 
 const handlers = {
   async hello(_msg, sender) {
     const tabId = sender.tab && sender.tab.id;
-    const sessionId = tabId != null ? await sessionForTab(tabId) : null;
-    return { type: 'config', enabled: !!sessionId, settings: pageConfig(await getSettings()) };
+    let sessionId = null;
+    if (tabId != null) {
+      const top = sender.frameId === 0;
+      sessionId = await ensureSession(tabId, top ? sender.url : sender.tab.url, { topLevel: top });
+    }
+    return { type: 'config', enabled: !!sessionId, settings: pageConfig(await settings()) };
   },
   events(msg, sender) {
-    ingest(msg.events, sender);
+    if (sender.tab) ingest(msg.events, { tabId: sender.tab.id, frameId: sender.frameId ?? 0 });
     return { ok: true };
   },
-  'popup:state': (msg) => tabState(msg.tabId),
-  'popup:start': (msg) => startSession(msg.tabId, msg),
-  'popup:stop': (msg) => stopSession(msg.tabId),
-  async 'popup:screenshot'(msg) {
+  'tab:state': (msg) => tabState(msg.tabId),
+  'tab:start': (msg) => startManual(msg.tabId, msg),
+  'tab:stop': (msg) => stopSession(msg.tabId, { pause: true }),
+  async 'tab:screenshot'(msg) {
     const sessionId = await sessionForTab(msg.tabId);
     if (!sessionId) throw new Error('This tab is not being tracked.');
     const shot = await queueScreenshot(msg.tabId, sessionId, null, 'manual');
-    return { ok: !!shot };
+    if (!shot) throw new Error('Screenshot failed. The tab must be visible.');
+    return { ok: true };
   },
   async 'rec:start'(msg) {
-    const sessionId = await sessionForTab(msg.tabId);
-    if (!sessionId) throw new Error('Start tracking first.');
+    let sessionId = await sessionForTab(msg.tabId);
+    if (!sessionId) sessionId = (await startManual(msg.tabId)).sessionId;
     await startRecording(msg.tabId, sessionId);
     return { ok: true };
   },
@@ -418,25 +807,26 @@ const handlers = {
   },
   'rec-ended': (msg) => onRecordingEnded(msg),
   async 'dash:state'() {
-    return { ok: true, active: await getActive() };
+    return { ok: true, active: { ...(await loadActive()) } };
   },
   async 'dash:rename'(msg) {
     await updateSession(msg.sessionId, (s) => {
       s.name = String(msg.name || '').slice(0, 200) || s.name;
+      s.auto = false; // named sessions are kept
     });
     broadcast({ type: 'sessions-changed' });
     return { ok: true };
   },
   async 'dash:delete'(msg) {
-    const active = await getActive();
+    const active = await loadActive();
     const tabKey = Object.keys(active).find((k) => active[k] === msg.sessionId);
-    if (tabKey) await stopSession(Number(tabKey));
+    if (tabKey) await stopSession(Number(tabKey), { pause: true });
     await serial(() => db.deleteSession(msg.sessionId));
     broadcast({ type: 'sessions-changed' });
     return { ok: true };
   },
   async 'dash:clearAll'() {
-    const active = await getActive();
+    const active = await loadActive();
     for (const tabId of Object.keys(active)) await stopSession(Number(tabId));
     await serial(() => db.clearAll());
     broadcast({ type: 'sessions-changed' });
@@ -460,7 +850,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // ------------------------------------------------------------------ browser events
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-  if (!info.url && info.status !== 'complete') return;
+  if (!info.url && info.status !== 'complete' && !info.title) return;
   const sessionId = await sessionForTab(tabId);
   if (!sessionId) return;
   if (info.url) {
@@ -470,11 +860,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
       broadcast({ type: 'live', sessionId, events: [ev] });
     });
   }
-  const s = await db.get('sessions', sessionId);
-  if (s) updateBadge(tabId, s);
+  if (info.title) {
+    const s = await updateSession(sessionId, (x) => {
+      if (!x.title) x.title = info.title;
+    });
+    if (s) updateBadge(tabId, s);
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  lastAction.delete(tabId);
+  setPaused(tabId, false).catch(() => {});
   stopSession(tabId).catch(() => {});
 });
 
@@ -483,8 +879,8 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   if (!tab) return;
   const sessionId = await sessionForTab(tab.id);
   if (command === 'toggle-tracking') {
-    if (sessionId) await stopSession(tab.id);
-    else await startSession(tab.id, {}).catch((e) => console.warn('[api-tracker]', e));
+    if (sessionId) await stopSession(tab.id, { pause: true });
+    else await startManual(tab.id).catch((e) => console.warn('[api-tracker]', e));
   } else if (command === 'take-screenshot' && sessionId) {
     queueScreenshot(tab.id, sessionId, null, 'manual');
   }
@@ -492,9 +888,29 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local' || !changes.settings) return;
-  const active = await getActive();
+  settingsP = null;
+  await refreshIgnore();
+  const active = await loadActive();
   for (const tabId of Object.keys(active)) pushConfig(Number(tabId), true);
 });
 
+// Clicking the toolbar icon opens the live side panel. Browsers without a side panel
+// get the dashboard in a tab instead.
+function setupAction() {
+  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
+}
+chrome.action.onClicked.addListener(() => {
+  chrome.tabs.create({ url: chrome.runtime.getURL(DASHBOARD_URL) });
+});
+
 chrome.runtime.onStartup.addListener(() => closeDanglingSessions());
-chrome.runtime.onInstalled.addListener(() => closeDanglingSessions());
+chrome.runtime.onInstalled.addListener(async () => {
+  await migrateSettings();
+  settingsP = null;
+  await refreshIgnore();
+  await closeDanglingSessions();
+});
+setupAction();
+refreshIgnore();

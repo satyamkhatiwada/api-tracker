@@ -1,10 +1,10 @@
 # API Tracker
 
-A browser extension that shows **every API call a web page makes**, which **UI click triggered it**, the **payload, response, headers and response time**, plus a **screenshot of each step** and an optional **video of the tab**.
+A browser extension that shows **every request and API call a web page makes**, which **UI click triggered it**, and the **payload, response, headers and response time**, like the DevTools Network tab but always on, linked to your clicks, and shareable. Screenshots and video recording are optional.
 
 Works in every Chromium browser: **Chrome, Edge, Brave, Opera, Vivaldi and Arc** (Manifest V3, Chrome 116+).
 
-**Steps view:** each click is a step with a screenshot (clicked element highlighted) and the API calls it triggered.
+**Steps view:** each click is a step with the requests it triggered (optional screenshot, with the clicked element highlighted).
 
 ![Steps view](docs/steps.png)
 
@@ -25,12 +25,15 @@ Works in every Chromium browser: **Chrome, Edge, Brave, Opera, Vivaldi and Arc**
 
 ## Features
 
-- **Live capture** of `fetch`, `XMLHttpRequest` and `navigator.sendBeacon`, including request and response **bodies**, headers, status, errors and aborts.
+- **Automatic**: every website you open is tracked straight away. No Start button. Click the toolbar icon to open the live side panel. Pause per tab, or exclude sites in Settings.
+- **Every request**: page loads, form posts, scripts, CSS, images, fonts and API calls, with status, the browser's real request headers (including cookies), response headers, remote IP and cache status.
+- **API calls in full**: `fetch`, `XMLHttpRequest` and `navigator.sendBeacon`, with request and response **bodies**.
+- **Type filters**: All / API / Doc / JS / CSS / Img / Font / Media / Other. In the Steps view, static files are folded into one line per step so API calls stand out.
 - **Click → API linking.** Every click, form submit, field change and Enter press becomes a *step*. Calls are linked to the step that triggered them:
   - **high confidence**: the call started inside the event handler
   - **medium**: it started within 2 s of the action (configurable)
   - calls from page load, timers and polling stay unlinked, so they don't pollute your steps
-- **Screenshots on every step**, with the clicked element outlined and the pointer position marked.
+- **Optional screenshots** on every step (off by default, turn on in Settings), with the clicked element outlined and the pointer position marked. A **Screenshot** button takes one on demand.
 - **Video recording** of the tab (WebM). Each step is a marker on the video timeline: click a step to jump to that moment.
 - **Response time**: total, time to first byte, and a full DNS / connect / TLS / waiting / download breakdown when the browser allows it, plus `Server-Timing` values.
 - **Console capture**: `console.*`, uncaught errors, unhandled promise rejections and failed resource loads, each linked to a step.
@@ -44,7 +47,7 @@ Works in every Chromium browser: **Chrome, Edge, Brave, Opera, Vivaldi and Arc**
 - **Secret masking** in exports (on by default): `Authorization`, cookies and API-key headers, plus `password` / `token` / `secret`-style fields in JSON, form and query strings.
 - **Copy as cURL / fetch** and **Replay in tab** (re-sends the request from the page, with its cookies).
 - **Side panel** mode: keep the tracker open next to the page.
-- Keyboard: `Alt+Shift+T` start / stop tracking, `Alt+Shift+K` screenshot, `Alt+Shift+A` open popup. In the dashboard: `↑/↓` or `j/k` move through calls, `/` search, `Esc` closes details.
+- Keyboard: `Alt+Shift+T` pause / resume tracking, `Alt+Shift+K` screenshot, `Alt+Shift+A` open the panel. In the dashboard: `↑/↓` or `j/k` move through calls, `/` search, `Esc` closes details.
 
 ## Install (developer mode)
 
@@ -61,10 +64,16 @@ No build step is needed: the extension is plain JavaScript.
 
 ## Use it
 
-1. Open the site you want to inspect and click the **API Tracker** icon.
-2. Optionally name the session, then tick **Record a video** and/or **Reload the page** (to capture calls made during page load).
-3. Press **Start tracking**, then use the site normally. The badge shows how many calls were captured.
-4. Click **Open side panel** or **All sessions** to watch it live, drill into any call, and export.
+1. Open any website. It is tracked automatically, and the badge shows how many API calls it has made.
+2. Click the **API Tracker** icon. The live panel opens next to the page.
+3. Click any request to see **Overview, Payload, Response, Headers, Timing and Initiator**. Use the type chips (API / Doc / JS…) to narrow the list.
+4. Use the page: each click becomes a **step** with the requests it triggered.
+5. Optional, from the bar at the top of the panel: **Record video**, **Screenshot**, or **Pause** tracking for this tab. **Full view ↗** opens the dashboard with all sessions in a tab.
+6. **Export** an HTML report, a HAR file, session JSON or the video.
+
+If a page was already open before you installed the extension, opening the panel attaches to it. Use **Track & reload** to also capture what it loads at startup.
+
+Each website gets its own session. Automatic sessions are cleaned up after 30 (configurable), but sessions you **rename** or **record** are kept.
 
 ### Try it on the demo site
 
@@ -105,12 +114,12 @@ Data stays **local** in the browser (IndexedDB). Nothing is sent anywhere.
 
 These come from browser security rules, not from bugs:
 
-- **Requests made outside page JavaScript** are not captured: images, scripts, CSS, full page navigations, and requests from service workers or Web Workers. (See the roadmap for a "Deep capture" mode that covers these.)
-- **Request headers** only include those the page set itself. The browser adds cookies and the user agent later, where pages can't see them.
+- **Response bodies** are captured for API calls (fetch / XHR). For page loads, scripts, CSS and images you get the URL, status, headers, timing and size, but not the body: browsers don't let extensions read those without the debugger API (see "Deep capture" in the roadmap).
+- Requests made by a page's **service worker** are not attributed to the tab.
 - **Cross-origin response headers and detailed timings** are limited unless the server sends `Access-Control-Expose-Headers` / `Timing-Allow-Origin`.
 - **Opaque (`no-cors`) responses** have no readable body.
 - **Screenshots** only work while the tracked tab is visible (that's how `captureVisibleTab` works).
-- **Recording** must be started from the popup, because Chrome requires a click on the extension for tab capture.
+- **Recording**: browsers only allow tab capture right after you click the extension's toolbar icon on that tab. Click the icon, then press **Record video**.
 - Internal pages (`chrome://`, the Web Store) can't be tracked.
 - Link detection is time-based for async code: a timer or poll that fires shortly after a click can be linked to that click at *medium* confidence. Check the confidence label and the initiator stack.
 
@@ -151,7 +160,7 @@ After editing files, click the reload icon on the extension card in `chrome://ex
 
 ## Privacy
 
-API Tracker stores everything locally in your browser and has no server. It reads pages only while you are tracking a tab. Exports mask common secrets by default, but **review exports before sharing**: response bodies can still contain personal data.
+API Tracker stores everything locally in your browser and has no server. Auto-tracking records requests (including bodies of API calls) on every site you visit: add sensitive sites such as banking and email to **Settings → Never auto-track these sites**, or turn auto-tracking off. Exports mask common secrets by default, but **review exports before sharing**: response bodies can still contain personal data.
 
 ## License
 

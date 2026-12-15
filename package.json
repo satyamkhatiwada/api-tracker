@@ -1,6 +1,6 @@
 {
   "name": "api-tracker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Browser extension that shows every API call a page makes, linked to the UI click that triggered it, with screenshots and video.",
   "type": "module",

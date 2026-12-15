@@ -5,8 +5,14 @@ export const uid = (prefix = '') =>
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export const SETTINGS_VERSION = 2;
+
 export const DEFAULT_SETTINGS = Object.freeze({
-  screenshotOnAction: true, // capture the visible tab after every click / submit / change
+  settingsVersion: SETTINGS_VERSION,
+  autoTrack: true, // start tracking automatically on every website you visit
+  excludeHosts: '', // one per line: never auto-track these sites (and their subdomains)
+  keepAutoSessions: 30, // how many automatic sessions to keep before the oldest are deleted
+  screenshotOnAction: false, // capture the visible tab after every click / submit / change
   captureBodies: true, // read request + response bodies
   captureConsole: true, // capture console.* and uncaught errors
   maxBodyKB: 1024, // bodies larger than this are truncated
@@ -25,6 +31,16 @@ export async function saveSettings(patch) {
   const next = { ...(await getSettings()), ...patch };
   await chrome.storage.local.set({ settings: next });
   return next;
+}
+
+/** Upgrades settings saved by older versions. */
+export async function migrateSettings() {
+  const { settings } = await chrome.storage.local.get('settings');
+  if (!settings || (settings.settingsVersion || 1) >= SETTINGS_VERSION) return;
+  // v2: screenshots became opt-in, auto-tracking was added.
+  settings.screenshotOnAction = false;
+  settings.settingsVersion = SETTINGS_VERSION;
+  await chrome.storage.local.set({ settings });
 }
 
 /** The subset of settings the page-world script needs. */

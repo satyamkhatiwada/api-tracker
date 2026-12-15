@@ -15,6 +15,7 @@ import {
   actionSummary,
   prettyText,
   truncate,
+  isStatic,
 } from './format.js';
 import { buildSteps } from './steps.js';
 
@@ -90,6 +91,7 @@ export function maskEvents(events) {
         url: maskUrl(ev.url),
         responseUrl: ev.responseUrl && maskUrl(ev.responseUrl),
         requestHeaders: maskHeaders(ev.requestHeaders),
+        browserRequestHeaders: maskHeaders(ev.browserRequestHeaders),
         responseHeaders: maskHeaders(ev.responseHeaders),
         requestBody: maskBody(ev.requestBody),
         responseBody: maskBody(ev.responseBody),
@@ -172,7 +174,7 @@ export function toHar(session, events, version = '0.1.0') {
           url: e.url,
           httpVersion: t.protocol || 'HTTP/1.1',
           cookies: [],
-          headers: toNv(e.requestHeaders),
+          headers: toNv(e.browserRequestHeaders || e.requestHeaders),
           queryString: query,
           postData,
           headersSize: -1,
@@ -330,8 +332,8 @@ export function toHtmlReport(session, events, images) {
   const origin = session.startedAt;
   const steps = buildSteps(events);
   const net = events.filter((e) => e.kind === 'network' && e.phase === 'end');
-  const failed = net.filter((e) => e.failed || e.status >= 400);
-  const slow = [...net].sort((a, b) => (b.duration || 0) - (a.duration || 0)).slice(0, 5);
+  const failed = net.filter((e) => (e.failed && !e.aborted) || e.status >= 400);
+  const slow = net.filter((e) => !isStatic(e)).sort((a, b) => (b.duration || 0) - (a.duration || 0)).slice(0, 5);
   const consoleErrors = events.filter((e) => e.kind === 'console' && e.level === 'error');
   const end = session.endedAt || Math.max(origin, ...events.map((e) => e.ts));
 
@@ -339,7 +341,10 @@ export function toHtmlReport(session, events, images) {
     .filter((s) => s.action || s.items.length)
     .map((s) => {
       const a = s.action;
-      const reqs = s.items.filter((i) => i.ev.kind === 'network').map((i) => reportRequest(i.ev, origin));
+      const netItems = s.items.filter((i) => i.ev.kind === 'network');
+      const staticCount = netItems.filter((i) => isStatic(i.ev)).length;
+      const reqs = netItems.filter((i) => !isStatic(i.ev)).map((i) => reportRequest(i.ev, origin));
+      if (staticCount) reqs.push(`<p class="muted">+ ${staticCount} static files (JS, CSS, images, fonts) not shown</p>`);
       const logs = s.items
         .filter((i) => i.ev.kind === 'console')
         .map((i) => `<div class="log ${esc(i.ev.level)}"><b>${esc(i.ev.level)}</b> ${esc(truncate(i.ev.args.join(' '), 2000))}</div>`);

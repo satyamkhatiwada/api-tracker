@@ -1272,3 +1272,41 @@ dialog::backdrop {
     padding: 10px;
   }
 }
+
+/* ------------------------------------------------------------ tab controls + static files */
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+}
+.controls button {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+button.ghost {
+  background: transparent;
+  color: var(--muted);
+}
+button.recording {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.1);
+}
+.static-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin-top: 4px;
+  font-size: 12px;
+  background: transparent;
+  border: 1px dashed var(--line2);
+  color: var(--text);
+}
+.summary b {
+  color: var(--text);
+}

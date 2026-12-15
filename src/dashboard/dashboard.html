@@ -47,8 +47,21 @@
           </div>
         </header>
 
+        <div id="controls" class="controls" hidden></div>
+
         <div class="filters">
           <input id="search" type="search" placeholder="Filter: URL, method, status, body, element…" />
+          <div id="typeFilter" class="chips">
+            <button data-type="all">All</button>
+            <button data-type="api" title="fetch / XHR / beacon calls">API</button>
+            <button data-type="doc" title="Page loads and form posts">Doc</button>
+            <button data-type="js">JS</button>
+            <button data-type="css">CSS</button>
+            <button data-type="img">Img</button>
+            <button data-type="font">Font</button>
+            <button data-type="media">Media</button>
+            <button data-type="other">Other</button>
+          </div>
           <div id="statusFilter" class="chips">
             <button data-status="all">All</button>
             <button data-status="s2">2xx</button>
@@ -75,13 +88,20 @@
     <dialog id="settings">
       <form method="dialog" id="settingsForm">
         <h2>Settings</h2>
-        <label class="check"><input type="checkbox" name="screenshotOnAction" /> Screenshot after every click / submit / change</label>
+        <label class="check"><input type="checkbox" name="autoTrack" /> Track every website automatically (no need to press Start)</label>
+        <label class="check"><input type="checkbox" name="screenshotOnAction" /> Screenshot after every click / submit / change (optional)</label>
         <label class="check"><input type="checkbox" name="captureBodies" /> Capture request and response bodies</label>
         <label class="check"><input type="checkbox" name="captureConsole" /> Capture console logs and errors</label>
         <label class="check"><input type="checkbox" name="maskSecretsOnExport" /> Mask tokens, passwords and auth headers in exports</label>
         <label class="field">Max body size (KB) <input type="number" name="maxBodyKB" min="1" max="20480" /></label>
         <label class="field">Link calls to a click if they start within (ms) <input type="number" name="actionWindowMs" min="0" max="30000" step="100" /></label>
         <label class="field">Screenshot JPEG quality (10–100) <input type="number" name="screenshotQuality" min="10" max="100" /></label>
+        <label class="field">Keep this many automatic sessions (older ones are deleted; renamed or recorded sessions are always kept)
+          <input type="number" name="keepAutoSessions" min="1" max="1000" />
+        </label>
+        <label class="field">Never auto-track these sites (one per line, e.g. mybank.com)
+          <textarea name="excludeHosts" rows="3" placeholder="mybank.com&#10;mail.google.com"></textarea>
+        </label>
         <label class="field">Ignore URLs (one per line, text or /regex/)
           <textarea name="ignorePatterns" rows="4" placeholder="google-analytics.com&#10;/\/(metrics|telemetry)\//"></textarea>
         </label>
