@@ -886,10 +886,37 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   }
 });
 
+/** Turning auto-tracking off stops the sessions it started (manual ones keep running). */
+async function stopAutoSessions() {
+  const active = await loadActive();
+  for (const tabId of Object.keys(active)) {
+    const s = await db.get('sessions', active[tabId]);
+    if (s && s.auto) {
+      await stopSession(Number(tabId));
+      await pushConfig(Number(tabId), false);
+    }
+  }
+}
+
+/** Turning auto-tracking on starts every open website tab (clearing per-tab pauses). */
+async function startOpenTabs() {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (!TRACKABLE.test(tab.url || '')) continue;
+    await setPaused(tab.id, false);
+    await ensureSession(tab.id, tab.url, {});
+    await pushConfig(tab.id, true);
+  }
+}
+
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local' || !changes.settings) return;
+  const was = changes.settings.oldValue ? changes.settings.oldValue.autoTrack : undefined;
+  const now = changes.settings.newValue ? changes.settings.newValue.autoTrack : undefined;
   settingsP = null;
   await refreshIgnore();
+  if (was !== false && now === false) await stopAutoSessions();
+  if (was === false && now === true) await startOpenTabs();
   const active = await loadActive();
   for (const tabId of Object.keys(active)) pushConfig(Number(tabId), true);
 });

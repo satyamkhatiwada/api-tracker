@@ -242,26 +242,48 @@ function renderSessionList() {
 }
 
 /** The bar with Record / Screenshot / Pause for the current tab. */
+function autoSwitch() {
+  const on = !!(S.settings && S.settings.autoTrack);
+  return `<label class="switch" title="When on, every website you open is tracked automatically">
+  <input type="checkbox" class="auto-toggle"${on ? ' checked' : ''} />
+  <span class="track"></span><span>Auto-track ${on ? 'on' : 'off'}</span>
+</label>`;
+}
+
+function syncAutoToggles() {
+  const on = !!(S.settings && S.settings.autoTrack);
+  $$('.auto-toggle').forEach((el) => (el.checked = on));
+}
+
+async function setAutoTrack(on) {
+  S.settings = await saveSettings({ autoTrack: on });
+  syncAutoToggles();
+  renderControls();
+  toast(on ? 'Auto-tracking on: websites you open are tracked' : 'Auto-tracking off: no new sites are tracked');
+  await refreshSessions();
+}
+
 function renderControls() {
   const bar = $('#controls');
   const t = S.tab;
-  if (!t || (!IS_PANEL && !t.session)) {
-    bar.hidden = true;
+  bar.hidden = false;
+  syncAutoToggles();
+  if (!t) {
+    bar.innerHTML = `${autoSwitch()}<span class="spacer"></span>${IS_PANEL ? '<button data-act="open-full" class="ghost">Full view ↗</button>' : ''}`;
     return;
   }
-  bar.hidden = false;
   const full = IS_PANEL ? '<button data-act="open-full" class="ghost" title="Open the full dashboard in a tab">Full view ↗</button>' : '';
   if (!t.trackable) {
-    bar.innerHTML = `<span class="muted">Browser pages (edge://, chrome://, the extension store) can't be tracked. Open a website.</span><span class="spacer"></span>${full}`;
+    bar.innerHTML = `${autoSwitch()}<span class="muted">Browser pages (edge://, chrome://, the extension store) can't be tracked. Open a website.</span><span class="spacer"></span>${full}`;
   } else if (t.session) {
-    bar.innerHTML = `<span class="live-badge">● Tracking this tab</span>
+    bar.innerHTML = `${autoSwitch()}<span class="live-badge">● Tracking this tab</span>
 <button data-act="${t.recording ? 'stoprec' : 'record'}" class="${t.recording ? 'recording' : ''}" ${t.recordingElsewhere ? 'disabled title="Another tab is being recorded"' : ''}>${t.recording ? '■ Stop recording' : '● Record video'}</button>
 <button data-act="shot">Screenshot</button>
 <button data-act="pause" title="Stop tracking this tab until you resume">Pause</button>
 <span class="spacer"></span>${full}`;
   } else {
     const why = t.paused ? 'Tracking is paused on this tab.' : S.settings && !S.settings.autoTrack ? 'Auto-tracking is off.' : 'Not tracking this tab yet.';
-    bar.innerHTML = `<span class="muted">${why}</span>
+    bar.innerHTML = `${autoSwitch()}<span class="muted">${why}</span>
 <button data-act="track" class="primary">Track this tab</button>
 <button data-act="track-reload" title="Reload so calls made while the page loads are captured too">Track &amp; reload</button>
 <span class="spacer"></span>${full}`;
@@ -1245,7 +1267,15 @@ function bindUi() {
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes.settings) S.settings = { ...S.settings, ...changes.settings.newValue };
+    if (area === 'local' && changes.settings) {
+      S.settings = { ...S.settings, ...changes.settings.newValue };
+      syncAutoToggles();
+      renderControls();
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    if (e.target.classList && e.target.classList.contains('auto-toggle')) setAutoTrack(e.target.checked);
   });
 
   if (IS_PANEL) {
@@ -1266,6 +1296,7 @@ async function init() {
   bindUi();
   S.settings = await getSettings();
   await loadSessions();
+  syncAutoToggles();
   if (IS_PANEL) {
     render();
     await followActiveTab();

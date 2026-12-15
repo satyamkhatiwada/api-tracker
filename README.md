@@ -71,6 +71,8 @@ No build step is needed: the extension is plain JavaScript.
 5. Optional, from the bar at the top of the panel: **Record video**, **Screenshot**, or **Pause** tracking for this tab. **Full view ↗** opens the dashboard with all sessions in a tab.
 6. **Export** an HTML report, a HAR file, session JSON or the video.
 
+**Turn auto-tracking on or off** with the **Auto-track** switch at the top of the panel (or in the sidebar). When it is off, no new sites are tracked and the automatic sessions that are running are stopped. Your manual sessions keep going.
+
 If a page was already open before you installed the extension, opening the panel attaches to it. Use **Track & reload** to also capture what it loads at startup.
 
 Each website gets its own session. Automatic sessions are cleaned up after 30 (configurable), but sessions you **rename** or **record** are kept.
